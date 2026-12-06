@@ -1,0 +1,2192 @@
+import * as THREE from 'three';
+import type { Arena } from '../engine/Arena';
+import { buildEnemy, makeShieldMaterial, setShieldOpacity, type EnemyModel, type RobotModel } from '../engine/models';
+import { Effects, makeBeam, setBeam } from '../engine/effects';
+import { HealthBar } from '../engine/HealthBar';
+import { DamageNumbers, type NumberKind } from '../engine/DamageNumbers';
+import { ENEMY_MAP } from '../data/enemies';
+import { ROBOT, SLOTS } from '../data/robot';
+import type { Sfx } from '../audio/sfx';
+import { applyDamage } from './damage';
+import { HIGH_GROUND, World } from './World';
+import { moveInput } from './input';
+import type {
+  BattleResult,
+  BattleSetup,
+  DamageType,
+  EnemyDef,
+  MapPoint,
+  MoveChip,
+  RobotStats,
+  StageDef,
+  TargetChip,
+  TargetLayer,
+  WeaponDef,
+} from './types';
+
+/** 로봇 실드가 다시 차오르기 시작하기까지 피격 없이 버텨야 하는 시간(초) */
+const ROBOT_SHIELD_DELAY = 2;
+
+/** 이동 칩 특수 능력 (src/data/research.ts의 칩 설명과 맞춘다) */
+const MOVE_EFFECTS = {
+  /** 카이팅: 가장 가까운 적에게서 멀어지는 동안 이동 속도 배율 */
+  kiteRetreatSpeed: 1.25,
+  /** 돌격: 이동 속도 배율, 근거리 피해 배율과 그 거리 */
+  chargeSpeed: 1.3,
+  chargeDamage: 1.2,
+  chargeRange: 8,
+  /** 고수: 멈춰 있는 동안 받는 피해 배율과 사거리 배율 */
+  holdDamageTaken: 0.75,
+  holdRange: 1.15,
+};
+
+/** 지형 효과 */
+const TERRAIN = {
+  /** 고지대: 사거리 배율과 시야 보너스 */
+  highRange: 1.1,
+  highVision: 6,
+  /** 수풀 은폐: 적이 로봇을 알아채는 거리 배율 */
+  bushDetect: 0.5,
+};
+
+/** 적 경계병이 로봇을 알아채는 거리, 경보가 옆 무리로 번지는 거리 */
+const GUARD_DETECT = 17;
+const ALERT_SPREAD = 16;
+/** 단말 조사 시간(초)과 거리 */
+const HACK_TIME = 3;
+const HACK_RANGE = 3.6;
+/** 귀환 지점 반경 */
+const EXTRACT_RANGE = 5;
+/** 아군 기지 주변 수리 (초당, 반경) */
+const BASE_REPAIR = { rate: 12, range: 10 };
+/** 아군 기지 시야 */
+const BASE_VISION = 22;
+/** 보급품 */
+const PICKUP_RANGE = 2.2;
+const REPAIR_KIT = 0.3;
+/** 섬멸 작전: 웨이브가 끝난 뒤 남은 적 위치를 미니맵에 알려 주는 간격(초) */
+const RADAR_INTERVAL = 12;
+const RADAR_SHOW = 4;
+
+const ROBOT_CHEST_Y = 2.1;
+/** 제트팩은 주변 이 거리 안에 다른 적이 JET_MAX_CROWD기보다 많이 있는 적에게는 뛰어들지 않는다 */
+const JET_CROWD_RADIUS = 4;
+const JET_MAX_CROWD = 2;
+/** 피해 숫자를 모아서 띄우는 간격(초). 연사 무기가 숫자로 화면을 덮지 않게 한다. */
+const NUMBER_WINDOW = 0.25;
+
+/** 짧은 시간 동안 받은 피해를 합산한다 */
+interface DamageAcc {
+  shield: number;
+  hp: number;
+  raw: number;
+  timer: number;
+}
+
+const newAcc = (): DamageAcc => ({ shield: 0, hp: 0, raw: 0, timer: 0 });
+
+const bulletGeo = new THREE.SphereGeometry(0.09, 6, 4);
+const missileGeo = new THREE.ConeGeometry(0.1, 0.45, 6).rotateX(Math.PI / 2);
+const enemyShotGeo = new THREE.SphereGeometry(0.18, 8, 6);
+const projectileMats = new Map<number, THREE.MeshBasicMaterial>();
+
+function projectileMat(color: number): THREE.MeshBasicMaterial {
+  let m = projectileMats.get(color);
+  if (!m) {
+    m = new THREE.MeshBasicMaterial({ color });
+    projectileMats.set(color, m);
+  }
+  return m;
+}
+
+function layerMatches(layer: TargetLayer, e: { def: EnemyDef }): boolean {
+  return layer === 'both' || (layer === 'air') === !!e.def.flying;
+}
+
+/** a에서 b로 가는 가장 짧은 각도 차 (-π~π) */
+function angleDiff(a: number, b: number): number {
+  const d = a - b;
+  return Math.atan2(Math.sin(d), Math.cos(d));
+}
+
+/** current에서 target 쪽으로 최대 maxStep만큼 회전 */
+function turnToward(current: number, target: number, maxStep: number): number {
+  const d = angleDiff(target, current);
+  return Math.abs(d) <= maxStep ? target : current + Math.sign(d) * maxStep;
+}
+
+function lerpAngle(a: number, b: number, t: number): number {
+  let d = (b - a) % (Math.PI * 2);
+  if (d > Math.PI) d -= Math.PI * 2;
+  if (d < -Math.PI) d += Math.PI * 2;
+  return a + d * t;
+}
+
+/**
+ * 적 행동:
+ * - guard: 배치된 자리를 지킨다. 로봇을 알아채거나 공격받으면 hunt로 바뀐다
+ * - hunt: 로봇을 쫓는다
+ * - assault: 아군 기지를 노린다. 로봇이 가까이 오거나 로봇에게 공격받으면 잠시 로봇을 노린다
+ */
+type EnemyMode = 'guard' | 'hunt' | 'assault';
+
+interface Enemy {
+  def: EnemyDef;
+  model: EnemyModel;
+  pos: THREE.Vector3;
+  /** 발밑 지면 높이 */
+  groundY: number;
+  hp: number;
+  maxHp: number;
+  shield: number;
+  maxShield: number;
+  cooldown: number;
+  alive: boolean;
+  bar: HealthBar;
+  flash: number;
+  shieldPulse: number;
+  phase: number;
+  acc: DamageAcc;
+  /** 남은 화상 시간(초)과 초당 피해 */
+  burn: number;
+  burnDps: number;
+  summonTimer: number;
+  /** 남은 기절 시간(초) */
+  stun: number;
+  mode: EnemyMode;
+  home: THREE.Vector3;
+  alerted: boolean;
+  /** 로봇에게 공격받은 뒤 로봇을 노리는 남은 시간 (assault용) */
+  aggro: number;
+  /** 작전 목표(적 기지) 수비대: 알아채면 기지 경보가 울린다 */
+  siteGuard: boolean;
+  /** 지금 시야 안에 있는지 */
+  visible: boolean;
+}
+
+interface WeaponState {
+  def: WeaponDef;
+  mesh: THREE.Object3D;
+  muzzle: THREE.Object3D;
+  cooldown: number;
+  beam: THREE.Mesh | null;
+  beamTarget: Enemy | null;
+  recoil: number;
+}
+
+interface Projectile {
+  kind: 'bullet' | 'missile' | 'enemy' | 'mortar' | 'flak';
+  /** 광역 피해가 닿는 층 (미사일은 쏜 대상의 층을 따른다) */
+  layer: TargetLayer;
+  /** 박격포 포물선 비행용 */
+  arc?: { from: THREE.Vector3; to: THREE.Vector3; t: number; duration: number; height: number };
+  mesh: THREE.Mesh;
+  vel: THREE.Vector3;
+  speed: number;
+  target: Enemy | null;
+  aim: THREE.Vector3;
+  weapon: WeaponDef | null;
+  damage: number;
+  life: number;
+  trail: number;
+  done: boolean;
+  /** 적 탄이 아군 기지를 노리는지 */
+  toBase?: boolean;
+}
+
+interface Terminal {
+  pos: THREE.Vector3;
+  mesh: THREE.Group;
+  screen: THREE.MeshStandardMaterial;
+  ring: THREE.Mesh;
+  progress: number;
+  done: boolean;
+  hasItem: boolean;
+}
+
+export type MarkerKind =
+  | 'enemy'
+  | 'boss'
+  | 'hq'
+  | 'turret'
+  | 'terminal'
+  | 'terminal-done'
+  | 'base'
+  | 'extract'
+  | 'repair'
+  | 'cache'
+  | 'ping';
+
+export interface MapMarker {
+  x: number;
+  z: number;
+  kind: MarkerKind;
+}
+
+export interface MapView {
+  world: World;
+  robot: { x: number; z: number; yaw: number };
+  markers: MapMarker[];
+  /** 목표 추정 범위 (아직 찾지 못했을 때) */
+  hint: { x: number; z: number; r: number } | null;
+  /** 지금 향해야 할 곳 */
+  objective: { x: number; z: number } | null;
+}
+
+export interface HudState {
+  hp: number;
+  maxHp: number;
+  shield: number;
+  maxShield: number;
+  elapsed: number;
+  objectives: { text: string; done: boolean }[];
+  /** 진행 중인 조사 등 */
+  progress: { label: string; value: number } | null;
+  /** 방어 작전의 아군 기지 */
+  base: { hp: number; maxHp: number } | null;
+  /** 살아 있는 보스 (여럿이면 체력이 가장 많은 쪽) 또는 발견한 적 사령부 */
+  boss: { name: string; hp: number; maxHp: number; shield: number; maxShield: number } | null;
+  /** 지형 상태 (은폐·고지대) */
+  status: string[];
+  toast: { id: number; text: string; kind: 'info' | 'good' | 'warn' } | null;
+  map: MapView;
+}
+
+export interface BattleCallbacks {
+  onHud(state: HudState): void;
+  onEnd(result: BattleResult): void;
+}
+
+/** 한 스테이지의 전투: 플레이어가 이동을 조종하고, 공격은 자동이다. */
+export class Battle {
+  private effects: Effects;
+  private enemies: Enemy[] = [];
+  private projectiles: Projectile[] = [];
+  private weapons: WeaponState[] = [];
+  private spawnQueue: { time: number; enemyId: string; angle: number; from: MapPoint | null; spread: number; offset: number }[] = [];
+  private spawnIndex = 0;
+  private killed = 0;
+  private elapsed = 0;
+  private stats: RobotStats;
+  private targetChip: TargetChip;
+  private moveChip: MoveChip;
+  /** 이번 스텝에 로봇이 움직였는지 (칩 능력 판정용) */
+  private robotMoving = false;
+  /** 조준 방향(게임 규칙): 전방 무기는 이 방향 ±fireArc/2 안의 적만 쏜다 */
+  private aimYaw = 0;
+  /** 다리 방향(연출): 이동 방향을 향한다 */
+  private legsYaw = 0;
+  /** 발밑의 전방 사격 각도 표시 */
+  private arcIndicator: THREE.Mesh | null = null;
+  /** 상체만 조준 방향으로 돌리는 연출 (설정에서 켜고 끈다) */
+  static torsoAim = true;
+  private hp: number;
+  private shield: number;
+  private lastHitAt = -Infinity;
+  private shieldBubble: THREE.Mesh | null = null;
+  private shieldPulse = 0;
+  private walkPhase = 0;
+  private walkAmount = 0;
+  private robotFlash = 0;
+  private robotDead = false;
+  private finished = false;
+  private endTimer = 0;
+  private result: BattleResult | null = null;
+  private endSent = false;
+  private numbers: DamageNumbers | null;
+  private robotAcc = newAcc();
+  private hpScale: number;
+  /** 제트팩 다음 돌진까지 남은 시간 (전투 시작 직후 바로 뛰지 않도록 조금 기다린다) */
+  private jetCooldown = 2;
+  /** 진행 중인 제트팩 돌진. 이 동안 로봇은 target만 노리고, 적은 로봇을 노리지 못한다 */
+  private dash: { target: Enemy; from: THREE.Vector3; land: THREE.Vector3; t: number } | null = null;
+
+  // ─── 지형·미션 ─────────────────────────────────────────
+  private concealed = false;
+  private highGround = false;
+  private visionTimer = 0;
+  private salvage = 0;
+  private cacheValue: number;
+  private toast: HudState['toast'] = null;
+  private toastId = 0;
+  private hq: Enemy | null = null;
+  private siteFound = false;
+  private alarm = false;
+  private reinforceTimer = 0;
+  private reinforceLeft = 0;
+  private terminals: Terminal[] = [];
+  private itemFound = false;
+  private extractBeacon: THREE.Group | null = null;
+  private baseHp = 0;
+  private baseMaxHp = 0;
+  private baseGroup: THREE.Group | null = null;
+  private baseBar: HealthBar | null = null;
+  private baseFlash = 0;
+  private radarTimer = RADAR_INTERVAL;
+  private radarShow = 0;
+  private arrow: THREE.Mesh;
+  private objective: { x: number; z: number } | null = null;
+
+  constructor(
+    private arena: Arena,
+    private robot: RobotModel,
+    private stage: StageDef,
+    setup: BattleSetup,
+    private world: World,
+    private sfx: Sfx,
+    private cb: BattleCallbacks,
+  ) {
+    this.effects = new Effects(arena.scene);
+    this.numbers = arena.overlay ? new DamageNumbers(arena.overlay) : null;
+    this.hpScale = stage.hpScale ?? 1;
+    this.stats = setup.robot;
+    this.hp = setup.robot.maxHp;
+    this.shield = setup.robot.shield;
+    this.targetChip = setup.chips.target;
+    this.moveChip = setup.chips.move;
+    this.cacheValue = Math.max(50, Math.round((stage.reward * 0.08) / 10) * 10);
+
+    // 출발: 지도 남쪽에서 북쪽(-z)을 바라본다
+    const start = world.start;
+    robot.group.position.set(start.x, world.height(start.x, start.z), start.z);
+    this.aimYaw = this.legsYaw = Math.PI;
+    robot.group.rotation.set(0, Math.PI, 0);
+    robot.group.visible = true;
+    robot.setLoadout(setup.loadout);
+    robot.group.updateMatrixWorld(true);
+    moveInput.clear();
+
+    if (this.stats.shield > 0) {
+      this.shieldBubble = new THREE.Mesh(new THREE.SphereGeometry(2.2, 24, 16), makeShieldMaterial(0x4fb3ff));
+      this.shieldBubble.position.y = 1.6;
+      robot.group.add(this.shieldBubble);
+    }
+
+    for (const slot of SLOTS) {
+      const def = setup.weapons[slot.id];
+      const mesh = robot.weaponMeshes[slot.id];
+      if (!def || !mesh) continue;
+      const beam = def.fireMode === 'beam' ? makeBeam(def.color) : null;
+      if (beam) {
+        beam.visible = false;
+        arena.scene.add(beam);
+      }
+      this.weapons.push({
+        def,
+        mesh,
+        muzzle: mesh.userData.muzzle as THREE.Object3D,
+        cooldown: Math.random() * 0.3,
+        beam,
+        beamTarget: null,
+        recoil: 0,
+      });
+    }
+    // 전방 무기가 있으면 발밑에 사격 각도를 옅게 표시한다
+    if (this.weapons.some((w) => !w.def.omni)) {
+      const half = THREE.MathUtils.degToRad(ROBOT.fireArc / 2);
+      const geo = new THREE.RingGeometry(2.1, 2.5, 32, 1, -Math.PI / 2 - half, half * 2).rotateX(-Math.PI / 2);
+      this.arcIndicator = new THREE.Mesh(
+        geo,
+        new THREE.MeshBasicMaterial({ color: 0x5ce1ff, transparent: true, opacity: 0.22, blending: THREE.AdditiveBlending, depthWrite: false }),
+      );
+      arena.scene.add(this.arcIndicator);
+    }
+
+    // 목표 방향 화살표 (로봇 주위를 돈다)
+    this.arrow = new THREE.Mesh(
+      new THREE.ConeGeometry(0.35, 1, 3).rotateX(Math.PI / 2),
+      new THREE.MeshBasicMaterial({ color: 0xffd166, transparent: true, opacity: 0.85, depthWrite: false }),
+    );
+    this.arrow.visible = false;
+    arena.scene.add(this.arrow);
+
+    this.setupMission();
+    this.queueWaves();
+    this.updateVision();
+    this.say(this.openingLine(), 'info');
+  }
+
+  // ─── 준비 ──────────────────────────────────────────────
+
+  private toWorld(p: MapPoint, scale = 0.88): THREE.Vector3 {
+    return new THREE.Vector3(p[0] * this.world.size * scale, 0, p[1] * this.world.size * scale);
+  }
+
+  private openingLine(): string {
+    switch (this.stage.mission.type) {
+      case 'annihilate':
+        return 'WASD로 이동 · 지역의 적을 모두 처치하라';
+      case 'destroy':
+        return '적 기지를 찾아라 · 미니맵의 붉은 원이 추정 위치';
+      case 'retrieve':
+        return `적 거점의 단말에서 ${this.stage.mission.item ?? '정보'}를 찾아라`;
+      case 'defend':
+        return '아군 기지를 지켜라 · 기지 근처에서는 기체가 수리된다';
+    }
+  }
+
+  private setupMission(): void {
+    const m = this.stage.mission;
+    const site = this.world.site;
+    if (m.type === 'destroy' && site) {
+      const hqDef: EnemyDef = { ...ENEMY_MAP.hq, hp: m.hqHp ?? ENEMY_MAP.hq.hp };
+      this.hq = this.spawnEnemy(hqDef, site.clone(), 'guard', true);
+    }
+    if (site && m.turrets) {
+      for (let i = 0; i < m.turrets; i++) {
+        const a = (i / m.turrets) * Math.PI * 2 + 0.4;
+        const r = m.type === 'destroy' ? 7.5 : 10;
+        this.spawnEnemy(ENEMY_MAP.turret, this.world.freeSpot(site.x + Math.cos(a) * r, site.z + Math.sin(a) * r, 1.2), 'guard', true);
+      }
+    }
+    if (m.type === 'retrieve' && site) {
+      const n = m.terminals ?? 1;
+      const itemIndex = Math.floor(Math.random() * n);
+      for (let i = 0; i < n; i++) {
+        const a = (i / n) * Math.PI * 2 + Math.random() * 0.6;
+        const r = n === 1 ? 0 : 5 + Math.random() * 2;
+        this.terminals.push(this.buildTerminal(new THREE.Vector3(site.x + Math.cos(a) * r, 0, site.z + Math.sin(a) * r), i === itemIndex));
+      }
+    }
+    if (m.reinforce) this.reinforceLeft = m.reinforce.max;
+    if (m.type === 'defend' && this.world.base) {
+      this.baseHp = this.baseMaxHp = m.baseHp ?? 2000;
+      this.buildAlliedBase(this.world.base);
+    }
+
+    for (const g of this.stage.groups ?? []) {
+      const center = g.at === 'site' ? site ?? this.world.start : this.toWorld(g.at);
+      const spread = g.spread ?? 4;
+      for (let i = 0; i < g.count; i++) {
+        let x: number;
+        let z: number;
+        if (g.at === 'site') {
+          // 기지 주변: 사령부·단말과 겹치지 않게 고리 모양으로
+          const a = Math.random() * Math.PI * 2;
+          const d = 4.5 + Math.random() * spread;
+          x = center.x + Math.cos(a) * d;
+          z = center.z + Math.sin(a) * d;
+        } else {
+          const a = Math.random() * Math.PI * 2;
+          const d = Math.sqrt(Math.random()) * spread;
+          x = center.x + Math.cos(a) * d;
+          z = center.z + Math.sin(a) * d;
+        }
+        const def = ENEMY_MAP[g.enemy];
+        this.spawnEnemy(def, this.world.freeSpot(x, z, def.radius), 'guard', g.at === 'site');
+      }
+    }
+  }
+
+  private queueWaves(): void {
+    for (const wave of this.stage.waves) {
+      const baseAngle = Math.random() * Math.PI * 2;
+      const spread = wave.spread ?? 1.2;
+      for (let i = 0; i < wave.count; i++) {
+        this.spawnQueue.push({
+          time: wave.start + i * wave.interval,
+          enemyId: wave.enemy,
+          angle: baseAngle + (Math.random() - 0.5) * spread,
+          from: wave.from ?? null,
+          spread,
+          offset: Math.random() - 0.5,
+        });
+      }
+    }
+    this.spawnQueue.sort((a, b) => a.time - b.time);
+  }
+
+  private buildTerminal(at: THREE.Vector3, hasItem: boolean): Terminal {
+    const w = this.world;
+    const p = w.freeSpot(at.x, at.z, 1);
+    p.y = w.height(p.x, p.z);
+    const mesh = new THREE.Group();
+    const dark = w.patch(new THREE.MeshStandardMaterial({ color: 0x2a3038, metalness: 0.5, roughness: 0.5 }));
+    const screen = w.patch(new THREE.MeshStandardMaterial({ color: 0x111111, emissive: 0xffd166, emissiveIntensity: 2 }));
+    const base = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.3, 0.9), dark);
+    base.position.y = 0.15;
+    const post = new THREE.Mesh(new THREE.BoxGeometry(0.7, 1.4, 0.4), dark);
+    post.position.y = 0.95;
+    post.castShadow = true;
+    const panel = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.45, 0.05), screen);
+    panel.position.set(0, 1.3, 0.23);
+    const antenna = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 0.9, 5), dark);
+    antenna.position.set(0.25, 2, 0);
+    mesh.add(base, post, panel, antenna);
+    mesh.position.copy(p);
+    mesh.rotation.y = Math.random() * Math.PI * 2;
+    this.world.group.add(mesh);
+    const ring = new THREE.Mesh(
+      new THREE.RingGeometry(HACK_RANGE - 0.25, HACK_RANGE, 40).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({ color: 0xffd166, transparent: true, opacity: 0.35, depthWrite: false }),
+    );
+    ring.position.set(p.x, p.y + 0.08, p.z);
+    ring.visible = false;
+    this.arena.scene.add(ring);
+    return { pos: p, mesh, screen, ring, progress: 0, done: false, hasItem };
+  }
+
+  private buildAlliedBase(at: THREE.Vector3): void {
+    const w = this.world;
+    const g = new THREE.Group();
+    const wall = w.patch(new THREE.MeshStandardMaterial({ color: 0x4a5866, metalness: 0.4, roughness: 0.6 }));
+    const light = w.patch(new THREE.MeshStandardMaterial({ color: 0x0a2530, emissive: 0x33ddff, emissiveIntensity: 2 }));
+    const add = (geo: THREE.BufferGeometry, mat: THREE.Material, x: number, y: number, z: number) => {
+      const m = new THREE.Mesh(geo, mat);
+      m.position.set(x, y, z);
+      m.castShadow = true;
+      m.receiveShadow = true;
+      g.add(m);
+    };
+    add(new THREE.CylinderGeometry(3.4, 3.8, 1.2, 8), wall, 0, 0.6, 0);
+    add(new THREE.BoxGeometry(3.6, 2.4, 3.6), wall, 0, 2.4, 0);
+    add(new THREE.BoxGeometry(3.7, 0.18, 3.7), light, 0, 3.2, 0);
+    add(new THREE.CylinderGeometry(0.1, 0.1, 3, 6), wall, 1.2, 5, 1.2);
+    add(new THREE.SphereGeometry(0.25, 10, 8), light, 1.2, 6.6, 1.2);
+    const pad = new THREE.Mesh(
+      new THREE.RingGeometry(BASE_REPAIR.range - 0.2, BASE_REPAIR.range, 64).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({ color: 0x33ddff, transparent: true, opacity: 0.25, depthWrite: false }),
+    );
+    pad.position.y = 0.08;
+    g.add(pad);
+    g.position.set(at.x, w.height(at.x, at.z), at.z);
+    w.group.add(g);
+    this.baseGroup = g;
+    this.baseBar = new HealthBar(4, false);
+    this.arena.scene.add(this.baseBar.group);
+    // 기지는 장애물처럼 막는다 (반경 3.6)
+    w.addObstacle({ x: at.x, z: at.z, r: 3.6, kind: 'rock' });
+  }
+
+  // ─── 매 프레임 ─────────────────────────────────────────
+
+  update(dt: number): void {
+    // 판정이 안정적이도록 고정 스텝으로 나눈다
+    let remaining = dt;
+    while (remaining > 1e-6) {
+      const step = Math.min(remaining, 1 / 60);
+      this.step(step);
+      remaining -= step;
+    }
+    if (this.numbers) {
+      const canvas = this.arena.renderer.domElement;
+      this.numbers.render(this.arena.camera, canvas.clientWidth, canvas.clientHeight);
+    }
+    this.cb.onHud(this.hudState());
+  }
+
+  private hudState(): HudState {
+    let boss: Enemy | null = null;
+    for (const e of this.enemies) {
+      if (e.alive && e.visible && e.def.boss && (!boss || e.hp > boss.hp)) boss = e;
+    }
+    if (!boss && this.hq?.alive && this.siteFound) boss = this.hq;
+    let progress: HudState['progress'] = null;
+    for (const t of this.terminals) {
+      if (!t.done && t.progress > 0 && this.distXZ(this.robot.group.position, t.pos) <= HACK_RANGE) {
+        progress = { label: '단말 조사 중', value: t.progress };
+      }
+    }
+    const status: string[] = [];
+    if (this.concealed) status.push('🌿 은폐');
+    if (this.highGround) status.push('⛰ 고지대 (사거리·시야 ↑)');
+    if (this.world.base && this.distXZ(this.robot.group.position, this.world.base) <= BASE_REPAIR.range) status.push('🔧 기지 수리');
+    if (this.alarm) status.push('🚨 경보');
+    return {
+      hp: this.hp,
+      maxHp: this.stats.maxHp,
+      shield: this.shield,
+      maxShield: this.stats.shield,
+      elapsed: this.elapsed,
+      objectives: this.objectives(),
+      progress,
+      base: this.baseMaxHp ? { hp: this.baseHp, maxHp: this.baseMaxHp } : null,
+      boss: boss
+        ? { name: boss.def.name, hp: boss.hp, maxHp: boss.maxHp, shield: boss.shield, maxShield: boss.maxShield }
+        : null,
+      status,
+      toast: this.toast,
+      map: this.mapView(),
+    };
+  }
+
+  private objectives(): { text: string; done: boolean }[] {
+    const m = this.stage.mission;
+    const mobile = this.enemies.filter((e) => e.alive && !e.def.structure).length;
+    const pending = this.spawnQueue.length - this.spawnIndex;
+    switch (m.type) {
+      case 'annihilate':
+        return [{ text: `적 섬멸 · 남은 적 ${mobile + pending}`, done: mobile + pending === 0 }];
+      case 'destroy':
+        return [
+          { text: '적 기지 발견', done: this.siteFound },
+          { text: `사령부 파괴${this.hq ? ` (${Math.round((Math.max(0, this.hq.hp) / this.hq.maxHp) * 100)}%)` : ''}`, done: !!this.hq && !this.hq.alive },
+        ];
+      case 'retrieve': {
+        const done = this.terminals.filter((t) => t.done).length;
+        return [
+          { text: '적 거점 발견', done: this.siteFound },
+          { text: `${m.item ?? '정보'} 확보 · 단말 ${done}/${this.terminals.length}`, done: this.itemFound },
+          { text: '출발 지점으로 귀환', done: false },
+        ];
+      }
+      case 'defend':
+        return [{ text: `공격 부대 저지 · 남은 적 ${mobile + pending}`, done: mobile + pending === 0 }];
+    }
+  }
+
+  private mapView(): MapView {
+    const p = this.robot.group.position;
+    const markers: MapMarker[] = [];
+    const w = this.world;
+    for (const e of this.enemies) {
+      if (!e.alive) continue;
+      if (e.def.structure) {
+        if (w.isExplored(e.pos.x, e.pos.z)) markers.push({ x: e.pos.x, z: e.pos.z, kind: e === this.hq ? 'hq' : 'turret' });
+      } else if (e.visible) {
+        markers.push({ x: e.pos.x, z: e.pos.z, kind: e.def.boss ? 'boss' : 'enemy' });
+      } else if (this.radarShow > 0) {
+        markers.push({ x: e.pos.x, z: e.pos.z, kind: 'ping' });
+      }
+    }
+    for (const t of this.terminals) {
+      if (w.isExplored(t.pos.x, t.pos.z)) markers.push({ x: t.pos.x, z: t.pos.z, kind: t.done ? 'terminal-done' : 'terminal' });
+    }
+    for (const k of w.pickups) {
+      if (!k.taken && w.isExplored(k.pos.x, k.pos.z)) markers.push({ x: k.pos.x, z: k.pos.z, kind: k.kind });
+    }
+    if (w.base) markers.push({ x: w.base.x, z: w.base.z, kind: 'base' });
+    if (this.itemFound) markers.push({ x: w.start.x, z: w.start.z, kind: 'extract' });
+    return {
+      world: w,
+      robot: { x: p.x, z: p.z, yaw: this.legsYaw },
+      markers,
+      hint: !this.siteFound ? w.siteHint : null,
+      objective: this.objective,
+    };
+  }
+
+  private say(text: string, kind: 'info' | 'good' | 'warn' = 'info'): void {
+    this.toast = { id: ++this.toastId, text, kind };
+  }
+
+  dispose(): void {
+    const scene = this.arena.scene;
+    for (const e of this.enemies) if (e.alive) this.removeEnemy(e);
+    for (const p of this.projectiles) scene.remove(p.mesh);
+    for (const w of this.weapons) {
+      if (w.beam) {
+        scene.remove(w.beam);
+        (w.beam.material as THREE.Material).dispose();
+      }
+    }
+    for (const t of this.terminals) {
+      scene.remove(t.ring);
+      t.ring.geometry.dispose();
+      (t.ring.material as THREE.Material).dispose();
+    }
+    if (this.baseBar) {
+      scene.remove(this.baseBar.group);
+      this.baseBar.dispose();
+    }
+    scene.remove(this.arrow);
+    this.arrow.geometry.dispose();
+    (this.arrow.material as THREE.Material).dispose();
+    this.effects.clear();
+    this.numbers?.clear();
+    if (this.arcIndicator) {
+      scene.remove(this.arcIndicator);
+      this.arcIndicator.geometry.dispose();
+      (this.arcIndicator.material as THREE.Material).dispose();
+    }
+    this.robot.setTorsoYaw(0);
+    if (this.shieldBubble) {
+      this.robot.group.remove(this.shieldBubble);
+      this.shieldBubble.geometry.dispose();
+      (this.shieldBubble.material as THREE.Material).dispose();
+    }
+    this.robot.group.visible = true;
+    this.robot.group.position.y = 0;
+    this.robot.setHitFlash(0);
+    this.robot.resetPose();
+    this.robot.animateWalk(0, 0);
+  }
+
+  // ─── 메인 스텝 ──────────────────────────────────────────
+
+  private step(dt: number): void {
+    this.elapsed += dt;
+    if (!this.finished) {
+      this.spawnDue();
+      this.updateRobot(dt);
+      this.updateWeapons(dt);
+      this.updateMission(dt);
+    }
+    this.visionTimer -= dt;
+    if (this.visionTimer <= 0) {
+      this.visionTimer = 0.1;
+      this.updateVision();
+    }
+    this.updateEnemies(dt);
+    this.updateProjectiles(dt);
+    this.effects.update(dt);
+    this.updateBars();
+    this.updatePickups(dt);
+    this.robot.update(dt);
+
+    this.robotFlash = Math.max(0, this.robotFlash - dt * 5);
+    this.robot.setHitFlash(this.robotFlash);
+
+    if (this.robotAcc.timer > 0) {
+      this.robotAcc.timer -= dt;
+      if (this.robotAcc.timer <= 0) this.flushRobotNumber();
+    }
+    this.numbers?.tick(dt);
+
+    if (!this.finished) {
+      this.checkEnd();
+    } else if (!this.endSent) {
+      this.endTimer -= dt;
+      if (this.endTimer <= 0 && this.result) {
+        this.endSent = true;
+        this.cb.onEnd(this.result);
+      }
+    }
+  }
+
+  private checkEnd(): void {
+    const m = this.stage.mission;
+    const allSpawned = this.spawnIndex >= this.spawnQueue.length;
+    const mobileLeft = this.enemies.some((e) => e.alive && !e.def.structure);
+    switch (m.type) {
+      case 'annihilate':
+      case 'defend':
+        if (allSpawned && !mobileLeft) this.finish(true);
+        break;
+      case 'destroy':
+        if (this.hq && !this.hq.alive) this.finish(true);
+        break;
+      case 'retrieve':
+        if (this.itemFound && this.distXZ(this.robot.group.position, this.world.start) <= EXTRACT_RANGE) this.finish(true);
+        break;
+    }
+  }
+
+  private finish(victory: boolean, reason?: string): void {
+    if (this.finished) return;
+    this.finished = true;
+    this.endTimer = victory ? 1.5 : 2.5;
+    for (const w of this.weapons) if (w.beam) w.beam.visible = false;
+    if (this.arcIndicator) this.arcIndicator.visible = false;
+    this.arrow.visible = false;
+    this.dash = null;
+    const p = this.robot.group.position;
+    p.y = this.world.height(p.x, p.z);
+    this.robot.group.rotation.y = this.aimYaw;
+    this.robot.setTorsoYaw(0);
+    this.robot.animateWalk(0, 0);
+    if (victory) {
+      this.say(this.stage.mission.type === 'destroy' ? '적 사령부 파괴! 작전 성공' : '작전 성공', 'good');
+      // 기지 파괴: 남은 적은 무너진다
+      if (this.stage.mission.type === 'destroy') {
+        for (const e of this.enemies) if (e.alive && e.def.structure) this.killEnemy(e);
+      }
+    }
+    const robotRatio = this.hp / this.stats.maxHp;
+    // 방어 작전은 아군 기지 체력으로 별점을 매긴다
+    const ratio = this.baseMaxHp ? this.baseHp / this.baseMaxHp : robotRatio;
+    const stars = victory ? (ratio >= 0.6 ? 3 : ratio >= 0.3 ? 2 : 1) : 0;
+    this.result = {
+      victory,
+      hpRatio: ratio,
+      stars,
+      time: this.elapsed,
+      kills: this.killed,
+      explored: this.world.exploredRatio,
+      salvage: this.salvage,
+      reason,
+    };
+    this.sfx.play(victory ? 'win' : 'lose');
+  }
+
+  // ─── 시야 ─────────────────────────────────────────────
+
+  private updateVision(): void {
+    const p = this.robot.group.position;
+    const sources = [{ x: p.x, z: p.z, r: ROBOT.vision + (this.highGround ? TERRAIN.highVision : 0) }];
+    if (this.world.base) sources.push({ x: this.world.base.x, z: this.world.base.z, r: BASE_VISION });
+    this.world.updateVision(sources);
+    for (const e of this.enemies) {
+      if (!e.alive) continue;
+      e.visible = this.world.isVisible(e.pos.x, e.pos.z, e.def.radius);
+      e.model.group.visible = e.visible;
+    }
+    const site = this.world.site;
+    if (!this.siteFound && site && this.world.isVisible(site.x, site.z, -4)) {
+      this.siteFound = true;
+      this.say(this.stage.mission.type === 'destroy' ? '적 기지 발견! 사령부를 파괴하라' : '적 거점 발견! 단말을 조사하라', 'warn');
+    }
+  }
+
+  // ─── 스폰 ──────────────────────────────────────────────
+
+  private spawnDue(): void {
+    while (this.spawnIndex < this.spawnQueue.length && this.spawnQueue[this.spawnIndex].time <= this.elapsed) {
+      const s = this.spawnQueue[this.spawnIndex++];
+      const def = ENEMY_MAP[s.enemyId];
+      const defend = this.stage.mission.type === 'defend';
+      let x: number;
+      let z: number;
+      if (s.from) {
+        // 지정된 방향(지도 가장자리)에서 등장. spread만큼 옆으로 흩어진다
+        const c = this.toWorld(s.from, 0.95);
+        const side = new THREE.Vector3(-c.z, 0, c.x).normalize();
+        const off = s.offset * s.spread * 14;
+        x = c.x + side.x * off;
+        z = c.z + side.z * off;
+      } else if (defend) {
+        const r = this.world.size * 0.95;
+        x = Math.cos(s.angle) * r;
+        z = Math.sin(s.angle) * r;
+      } else {
+        // 로봇의 시야 바로 바깥에서 나타난다
+        const p = this.robot.group.position;
+        const r = ROBOT.vision + 8;
+        x = p.x + Math.cos(s.angle) * r;
+        z = p.z + Math.sin(s.angle) * r;
+      }
+      const lim = this.world.size - 2;
+      x = THREE.MathUtils.clamp(x, -lim, lim);
+      z = THREE.MathUtils.clamp(z, -lim, lim);
+      this.spawnEnemy(def, this.world.freeSpot(x, z, def.radius), defend ? 'assault' : 'hunt', false);
+    }
+  }
+
+  private spawnEnemy(def: EnemyDef, pos: THREE.Vector3, mode: EnemyMode, siteGuard: boolean): Enemy {
+    const model = buildEnemy(def);
+    const groundY = this.world.height(pos.x, pos.z);
+    model.group.position.set(pos.x, groundY, pos.z);
+    model.group.rotation.y = Math.random() * Math.PI * 2;
+    this.arena.scene.add(model.group);
+    const bar = new HealthBar(Math.max(0.8, def.radius * 1.4), def.shield > 0);
+    bar.group.visible = false;
+    this.arena.scene.add(bar.group);
+    const hp = def.hp * this.hpScale;
+    const shield = def.shield * this.hpScale;
+    const e: Enemy = {
+      def,
+      model,
+      pos,
+      groundY,
+      hp,
+      maxHp: hp,
+      shield,
+      maxShield: shield,
+      cooldown: def.attackCooldown * Math.random(),
+      alive: true,
+      bar,
+      flash: 0,
+      shieldPulse: 0,
+      phase: Math.random() * 10,
+      acc: newAcc(),
+      burn: 0,
+      burnDps: 0,
+      stun: 0,
+      summonTimer: def.summon ? def.summon.interval * 0.5 : 0,
+      mode,
+      home: pos.clone(),
+      alerted: mode !== 'guard',
+      aggro: 0,
+      siteGuard,
+      visible: this.world.isVisible(pos.x, pos.z, def.radius),
+    };
+    model.group.visible = e.visible;
+    this.enemies.push(e);
+    if (e.visible) this.effects.flash(new THREE.Vector3(pos.x, groundY + model.hitHeight, pos.z), def.color, def.radius * 1.5);
+    return e;
+  }
+
+  /** 보스가 부하를 불러낸다 */
+  private summon(e: Enemy): void {
+    const s = e.def.summon!;
+    const def = ENEMY_MAP[s.enemy];
+    for (let i = 0; i < s.count; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const d = e.def.radius + 1 + Math.random();
+      const spot = this.world.freeSpot(e.pos.x + Math.cos(a) * d, e.pos.z + Math.sin(a) * d, def.radius);
+      this.spawnEnemy(def, spot, this.stage.mission.type === 'defend' ? 'assault' : 'hunt', false);
+    }
+    if (e.visible) this.effects.explosion(this.hitPoint(e), 1.5, e.def.color);
+  }
+
+  // ─── 경보 ─────────────────────────────────────────────
+
+  /** 적이 로봇을 알아챈다. 근처의 경계병에게 번지고, 기지 수비대면 기지 경보가 울린다 */
+  private alert(first: Enemy): void {
+    const queue = [first];
+    while (queue.length) {
+      const e = queue.pop()!;
+      if (e.alerted) continue;
+      e.alerted = true;
+      if (e.mode === 'guard' && !e.def.structure) e.mode = 'hunt';
+      if (e.siteGuard) this.raiseAlarm();
+      for (const o of this.enemies) {
+        if (o.alive && !o.alerted && Math.hypot(o.pos.x - e.pos.x, o.pos.z - e.pos.z) <= ALERT_SPREAD) queue.push(o);
+      }
+    }
+  }
+
+  private raiseAlarm(): void {
+    if (this.alarm) return;
+    this.alarm = true;
+    this.reinforceTimer = 4;
+    const m = this.stage.mission;
+    if (m.type === 'destroy' || m.type === 'retrieve') {
+      this.say(m.reinforce ? '경보 발령! 적 증원 부대가 출동한다' : '경보 발령! 수비대가 움직인다', 'warn');
+      // 기지 수비대 전체가 깨어난다
+      for (const e of this.enemies) if (e.alive && e.siteGuard && !e.alerted) this.alert(e);
+    }
+  }
+
+  // ─── 미션 진행 ─────────────────────────────────────────
+
+  private updateMission(dt: number): void {
+    const m = this.stage.mission;
+    const p = this.robot.group.position;
+
+    // 증원: 경보가 울리면 목표 지점에서 주기적으로 나온다
+    if (this.alarm && m.reinforce && this.reinforceLeft > 0 && this.world.site && (!this.hq || this.hq.alive)) {
+      this.reinforceTimer -= dt;
+      if (this.reinforceTimer <= 0) {
+        this.reinforceTimer = m.reinforce.interval;
+        this.reinforceLeft--;
+        const def = ENEMY_MAP[m.reinforce.enemy];
+        const site = this.world.site;
+        for (let i = 0; i < m.reinforce.count; i++) {
+          const a = Math.random() * Math.PI * 2;
+          const spot = this.world.freeSpot(site.x + Math.cos(a) * 5, site.z + Math.sin(a) * 5, def.radius);
+          this.spawnEnemy(def, spot, 'hunt', false);
+        }
+      }
+    }
+
+    // 단말 조사
+    for (const t of this.terminals) {
+      const near = !t.done && !this.dash && this.distXZ(p, t.pos) <= HACK_RANGE;
+      t.ring.visible = !t.done && this.world.isExplored(t.pos.x, t.pos.z);
+      (t.ring.material as THREE.MeshBasicMaterial).opacity = near ? 0.75 : 0.3;
+      if (!near) continue;
+      if (t.progress === 0) {
+        this.say('단말 조사 시작 · 자리를 지켜라', 'info');
+        this.raiseAlarm();
+      }
+      t.progress = Math.min(1, t.progress + dt / HACK_TIME);
+      if (t.progress >= 1) {
+        t.done = true;
+        t.screen.emissive.set(t.hasItem ? 0x3ddc84 : 0x555555);
+        t.ring.visible = false;
+        this.sfx.play('buy');
+        if (t.hasItem) {
+          this.itemFound = true;
+          this.say(`${m.item ?? '정보'} 확보! 출발 지점(초록 표시)으로 귀환하라`, 'good');
+          this.buildExtractBeacon();
+        } else {
+          this.salvage += Math.round(this.cacheValue / 2);
+          this.say(`빈 단말 · 남은 단말을 조사하라 (자료 회수 +${Math.round(this.cacheValue / 2)} CR)`, 'info');
+        }
+      }
+    }
+    if (this.extractBeacon) {
+      this.extractBeacon.rotation.y += dt * 1.5;
+      const s = 1 + Math.sin(this.elapsed * 4) * 0.05;
+      this.extractBeacon.scale.set(s, 1, s);
+    }
+
+    // 섬멸: 웨이브가 끝나면 남은 적 위치를 주기적으로 알려 준다
+    if (m.type === 'annihilate' && this.spawnIndex >= this.spawnQueue.length) {
+      this.radarShow = Math.max(0, this.radarShow - dt);
+      this.radarTimer -= dt;
+      if (this.radarTimer <= 0) {
+        this.radarTimer = RADAR_INTERVAL;
+        if (this.enemies.some((e) => e.alive && !e.visible && !e.def.structure)) {
+          this.radarShow = RADAR_SHOW;
+          this.say('레이더 탐지: 남은 적 위치를 미니맵에 표시', 'info');
+        }
+      }
+    }
+
+    // 아군 기지: 근처에서 로봇 수리, 피해 깜빡임, 체력 막대
+    if (this.world.base && this.baseGroup && this.baseBar) {
+      if (this.distXZ(p, this.world.base) <= BASE_REPAIR.range && this.hp < this.stats.maxHp) {
+        this.hp = Math.min(this.stats.maxHp, this.hp + BASE_REPAIR.rate * dt);
+      }
+      this.baseFlash = Math.max(0, this.baseFlash - dt * 4);
+      const b = this.world.base;
+      this.baseBar.group.position.set(b.x, this.baseGroup.position.y + 7.4, b.z);
+      this.baseBar.group.quaternion.copy(this.arena.camera.quaternion);
+      this.baseBar.set(this.baseHp / this.baseMaxHp, 0);
+    }
+
+    this.updateObjectiveArrow(dt);
+  }
+
+  private buildExtractBeacon(): void {
+    const s = this.world.start;
+    const g = new THREE.Group();
+    // 빛기둥: 가장자리만 은은하게 (카메라 가까이 와도 화면을 덮지 않게)
+    const mat = new THREE.MeshBasicMaterial({
+      color: 0x3ddc84,
+      transparent: true,
+      opacity: 0.13,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+    });
+    const column = new THREE.Mesh(new THREE.CylinderGeometry(EXTRACT_RANGE * 0.5, EXTRACT_RANGE, 9, 32, 1, true), mat);
+    column.position.y = 4.5;
+    g.add(column);
+    const ring = new THREE.Mesh(
+      new THREE.RingGeometry(EXTRACT_RANGE - 0.3, EXTRACT_RANGE, 48).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({ color: 0x3ddc84, transparent: true, opacity: 0.8, depthWrite: false }),
+    );
+    ring.position.y = 0.1;
+    g.add(ring);
+    g.position.set(s.x, this.world.height(s.x, s.z), s.z);
+    this.world.group.add(g);
+    this.extractBeacon = g;
+  }
+
+  /** 지금 향해야 할 목표와 로봇 주위의 방향 화살표 */
+  private updateObjectiveArrow(dt: number): void {
+    const p = this.robot.group.position;
+    const m = this.stage.mission;
+    const w = this.world;
+    let target: { x: number; z: number } | null = null;
+    const hint = w.siteHint;
+    const inHint = hint ? Math.hypot(p.x - hint.x, p.z - hint.z) < hint.r * 0.6 : false;
+    if (m.type === 'destroy') {
+      if (this.siteFound && this.hq?.alive) target = this.hq.pos;
+      else if (!this.siteFound && hint && !inHint) target = hint;
+    } else if (m.type === 'retrieve') {
+      if (this.itemFound) target = w.start;
+      else if (this.siteFound) {
+        let best = Infinity;
+        for (const t of this.terminals) {
+          const d = this.distXZ(p, t.pos);
+          if (!t.done && d < best) {
+            best = d;
+            target = t.pos;
+          }
+        }
+      } else if (hint && !inHint) target = hint;
+    } else if (m.type === 'defend' && w.base) {
+      if (this.distXZ(p, w.base) > 28) target = w.base;
+    } else if (m.type === 'annihilate' && this.radarShow > 0) {
+      let best = Infinity;
+      for (const e of this.enemies) {
+        if (!e.alive || e.def.structure) continue;
+        const d = this.distXZ(p, e.pos);
+        if (d < best) {
+          best = d;
+          target = e.pos;
+        }
+      }
+    }
+    this.objective = target ? { x: target.x, z: target.z } : null;
+    const show = !!target && Math.hypot(target.x - p.x, target.z - p.z) > 6;
+    this.arrow.visible = show;
+    if (show && target) {
+      const yaw = Math.atan2(target.x - p.x, target.z - p.z);
+      const bob = 3.3 + Math.sin(this.elapsed * 5) * 0.15;
+      this.arrow.position.set(p.x + Math.sin(yaw) * bob, p.y + 0.4, p.z + Math.cos(yaw) * bob);
+      this.arrow.rotation.set(0, yaw, 0);
+    }
+    void dt;
+  }
+
+  private updatePickups(dt: number): void {
+    const p = this.robot.group.position;
+    for (const k of this.world.pickups) {
+      if (k.taken) continue;
+      k.mesh.rotation.y += dt * 1.2;
+      k.mesh.position.y = k.pos.y + 0.6 + Math.sin(this.elapsed * 2 + k.pos.x) * 0.15;
+      if (this.finished || this.dash || this.distXZ(p, k.pos) > PICKUP_RANGE) continue;
+      if (k.kind === 'repair' && this.hp >= this.stats.maxHp - 1) continue; // 체력이 가득하면 남겨 둔다
+      k.taken = true;
+      k.mesh.visible = false;
+      this.sfx.play('buy');
+      this.effects.shockwave(new THREE.Vector3(k.pos.x, k.pos.y + 0.5, k.pos.z), 2, k.kind === 'repair' ? 0x3ddc84 : 0xffc23d);
+      if (k.kind === 'repair') {
+        const heal = this.stats.maxHp * REPAIR_KIT;
+        this.hp = Math.min(this.stats.maxHp, this.hp + heal);
+        this.say(`수리 키트 · 내구도 +${Math.round(heal)}`, 'good');
+      } else {
+        this.salvage += this.cacheValue;
+        this.say(`보급 상자 · +${this.cacheValue} CR`, 'good');
+      }
+    }
+  }
+
+  // ─── 로봇 ──────────────────────────────────────────────
+
+  private updateRobot(dt: number): void {
+    const s = this.stats;
+    if (s.repair > 0) this.hp = Math.min(s.maxHp, this.hp + s.repair * dt);
+    if (s.shield > 0 && this.elapsed - this.lastHitAt >= ROBOT_SHIELD_DELAY) {
+      this.shield = Math.min(s.shield, this.shield + s.shieldRegen * dt);
+    }
+    if (this.shieldBubble) {
+      this.shieldPulse = Math.max(0, this.shieldPulse - dt * 4);
+      const ratio = this.shield / s.shield;
+      this.shieldBubble.visible = ratio > 0.02;
+      setShieldOpacity(this.shieldBubble, 0.05 + ratio * 0.15 + this.shieldPulse * 0.3);
+    }
+
+    const g = this.robot.group;
+    const p = g.position;
+
+    // 제트팩: 돌진 중이면 비행만 하고, 아니면 돌진할 적을 찾는다
+    if (s.jet) {
+      if (!this.dash) {
+        this.jetCooldown -= dt;
+        const target = this.jetCooldown <= 0 ? this.pickDashTarget(p) : null;
+        if (target) {
+          this.dash = { target, from: p.clone(), land: this.landPoint(target, p), t: 0 };
+          this.sfx.play('missile');
+          this.arena.addShake(0.1);
+        }
+      }
+      if (this.dash) {
+        this.updateDash(dt);
+        return;
+      }
+    }
+
+    // 플레이어 입력: 화면 기준 방향을 카메라 방향에 맞춰 월드 방향으로 바꾼다
+    const input = moveInput.vector;
+    const camYaw = this.arena.cameraYaw;
+    const fx = Math.sin(camYaw);
+    const fz = Math.cos(camYaw);
+    const move = new THREE.Vector3(fx * input.y - fz * input.x, 0, fz * input.y + fx * input.x);
+    let moving = false;
+    let moveYaw: number | null = null;
+    const amount = Math.min(1, move.length());
+    if (amount > 0.05) {
+      move.normalize();
+      let speed = s.speed * amount;
+      if (this.moveChip === 'charge') speed *= MOVE_EFFECTS.chargeSpeed;
+      if (this.moveChip === 'kite') {
+        const near = this.nearestEnemy(p, true);
+        if (near) {
+          const away = new THREE.Vector3(p.x - near.pos.x, 0, p.z - near.pos.z).normalize();
+          if (away.dot(move) > 0.3) speed *= MOVE_EFFECTS.kiteRetreatSpeed;
+        }
+      }
+      const before = p.clone();
+      p.addScaledVector(move, speed * dt);
+      this.world.collide(p, ROBOT.radius);
+      this.collideStructures(p);
+      moving = p.distanceToSquared(before) > 1e-6;
+      moveYaw = Math.atan2(move.x, move.z);
+    } else {
+      this.world.collide(p, ROBOT.radius);
+      this.collideStructures(p);
+    }
+    p.y = this.world.height(p.x, p.z);
+    this.concealed = this.world.inBush(p.x, p.z);
+    this.highGround = p.y >= HIGH_GROUND;
+
+    // 조준: 조준 칩이 고른 목표를 향해 초당 turnSpeed도까지만 돈다 (게임 규칙)
+    const aim = this.pickAimTarget(p);
+    const turn = THREE.MathUtils.degToRad(ROBOT.turnSpeed) * dt;
+    if (aim) this.aimYaw = turnToward(this.aimYaw, Math.atan2(aim.pos.x - p.x, aim.pos.z - p.z), turn);
+    else if (moveYaw !== null) this.aimYaw = turnToward(this.aimYaw, moveYaw, turn * 1.5);
+    this.updateBodyFacing(moveYaw, dt);
+
+    this.walkAmount += ((moving ? 1 : 0) - this.walkAmount) * Math.min(1, dt * 8);
+    if (moving) this.walkPhase += dt * 9 * (s.speed / 3.5);
+    this.robot.animateWalk(this.walkPhase, this.walkAmount);
+    g.updateMatrixWorld(true);
+    this.robotMoving = moving;
+  }
+
+  /** 구조물(포탑·사령부)은 밀리지 않으므로 로봇을 밀어낸다 */
+  private collideStructures(p: THREE.Vector3): void {
+    for (const e of this.enemies) {
+      if (!e.alive || !e.def.structure) continue;
+      const dx = p.x - e.pos.x;
+      const dz = p.z - e.pos.z;
+      const min = e.def.radius + ROBOT.radius;
+      const d = Math.hypot(dx, dz);
+      if (d < min && d > 1e-4) {
+        p.x = e.pos.x + (dx / d) * min;
+        p.z = e.pos.z + (dz / d) * min;
+      }
+    }
+  }
+
+  // ─── 제트팩 돌진 ───────────────────────────────────────
+
+  /**
+   * 돌진할 적: 돌진 거리 안의 보이는 지상 적 중 조준 칩 우선순위가 가장 높은 적 (동률이면 가까운 순).
+   * 비행체 앞에는 착지할 수 없고, 적이 떼로 뭉쳐 있는 곳에는 뛰어들지 않는다.
+   */
+  private pickDashTarget(p: THREE.Vector3): Enemy | null {
+    const jet = this.stats.jet!;
+    let best: Enemy | null = null;
+    let bestKey = Infinity;
+    let bestD = Infinity;
+    for (const e of this.enemies) {
+      if (!e.alive || !e.visible || e.def.flying || e.def.structure) continue;
+      const d = this.distanceTo(p, e);
+      if (d < jet.minRange || d > jet.range) continue;
+      if (this.crowdAround(e) > JET_MAX_CROWD) continue;
+      const key = this.priorityKey(e);
+      if (key < bestKey || (key === bestKey && d < bestD)) {
+        best = e;
+        bestKey = key;
+        bestD = d;
+      }
+    }
+    return best;
+  }
+
+  private crowdAround(target: Enemy): number {
+    let n = 0;
+    for (const e of this.enemies) {
+      if (e === target || !e.alive) continue;
+      if (Math.hypot(e.pos.x - target.pos.x, e.pos.z - target.pos.z) - e.def.radius <= JET_CROWD_RADIUS + target.def.radius) n++;
+    }
+    return n;
+  }
+
+  /** 출발점에서 본 적의 바로 앞 (서로 닿을락 말락 한 거리) */
+  private landPoint(e: Enemy, from: THREE.Vector3): THREE.Vector3 {
+    const dir = new THREE.Vector3(e.pos.x - from.x, 0, e.pos.z - from.z);
+    const len = dir.length();
+    if (len > 1e-4) dir.divideScalar(len);
+    const gap = e.def.radius + ROBOT.radius + 0.2;
+    const land = new THREE.Vector3(e.pos.x - dir.x * gap, 0, e.pos.z - dir.z * gap);
+    this.world.collide(land, ROBOT.radius);
+    return land;
+  }
+
+  private updateDash(dt: number): void {
+    const jet = this.stats.jet!;
+    const d = this.dash!;
+    const g = this.robot.group;
+    const p = g.position;
+    d.t = Math.min(1, d.t + dt / jet.duration);
+    if (d.target.alive) d.land.copy(this.landPoint(d.target, d.from));
+
+    const e = 1 - (1 - d.t) * (1 - d.t);
+    p.x = d.from.x + (d.land.x - d.from.x) * e;
+    p.z = d.from.z + (d.land.z - d.from.z) * e;
+    p.y = this.world.height(p.x, p.z) + Math.sin(d.t * Math.PI) * jet.height;
+
+    const look = d.target.alive ? d.target.pos : d.land;
+    const yaw = Math.atan2(look.x - p.x, look.z - p.z);
+    this.aimYaw = turnToward(this.aimYaw, yaw, Math.PI * 4 * dt);
+    this.legsYaw = this.aimYaw;
+    g.rotation.y = this.aimYaw;
+    this.robot.setTorsoYaw(0);
+    if (this.arcIndicator) {
+      this.arcIndicator.position.set(p.x, this.world.height(p.x, p.z) + 0.06, p.z);
+      this.arcIndicator.rotation.y = this.aimYaw;
+    }
+
+    this.walkAmount += (0 - this.walkAmount) * Math.min(1, dt * 8);
+    this.robot.animateWalk(this.walkPhase, this.walkAmount);
+    g.updateMatrixWorld(true);
+    this.robotMoving = true;
+
+    if (d.t < 0.92) {
+      const tilt = 0.6;
+      const dir = new THREE.Vector3(-Math.sin(this.aimYaw) * Math.cos(tilt), -Math.sin(tilt), -Math.cos(this.aimYaw) * Math.cos(tilt));
+      const nozzles = (this.robot.weaponMeshes.core?.userData.nozzles as THREE.Object3D[] | undefined) ?? [];
+      const fallback = new THREE.Vector3(p.x - Math.sin(this.aimYaw) * 0.7, p.y + 1.6, p.z - Math.cos(this.aimYaw) * 0.7);
+      const sources = nozzles.length ? nozzles.map((n) => n.getWorldPosition(new THREE.Vector3())) : [fallback];
+      for (const src of sources) {
+        this.effects.thrust(src, dir);
+        if (d.t < 0.25) this.effects.thrust(src, dir);
+      }
+      if (Math.random() < dt * 25) this.effects.smoke(sources[0]);
+    }
+
+    if (d.t >= 1) this.landDash();
+  }
+
+  private landDash(): void {
+    const jet = this.stats.jet!;
+    const d = this.dash!;
+    this.dash = null;
+    this.jetCooldown = jet.cooldown;
+    const p = this.robot.group.position;
+    p.y = this.world.height(p.x, p.z);
+    this.robot.group.updateMatrixWorld(true);
+    const ground = new THREE.Vector3(p.x, p.y + 0.3, p.z);
+    this.effects.shockwave(ground, 2.2, 0xff8a3d);
+    this.effects.smoke(ground);
+    this.arena.addShake(0.25);
+    if (d.target.alive) {
+      this.effects.sparks(this.hitPoint(d.target), 0xffc04a, 8);
+      this.damageEnemy(d.target, jet.damage, 'kinetic', jet.pierce);
+      if (d.target.alive && jet.stun > 0) {
+        d.target.stun = Math.max(d.target.stun, d.target.def.boss ? jet.stun / 2 : jet.stun);
+      }
+    }
+    this.sfx.play('explosion');
+  }
+
+  // ─── 조준 방향 ─────────────────────────────────────────
+
+  /**
+   * 로봇이 바라볼 목표: 전방 무기가 노릴 수 있는 보이는 적 중 조준 칩 우선순위가 가장 높은 적.
+   * 사거리 안에 없으면 가까이(사거리 + 6) 있는 적을 미리 바라본다. 그것도 없으면 null (이동 방향을 본다).
+   */
+  private pickAimTarget(p: THREE.Vector3): Enemy | null {
+    const forward = this.weapons.filter((w) => !w.def.omni);
+    let best: Enemy | null = null;
+    let bestKey = Infinity;
+    let bestD = Infinity;
+    for (const e of this.enemies) {
+      if (!e.alive || !e.visible) continue;
+      const d = this.distanceTo(p, e);
+      const usable = forward.some((w) => layerMatches(w.def.targets, e) && d <= this.rangeOf(w.def) && d >= (w.def.minRange ?? 0));
+      if (!usable) continue;
+      const key = this.priorityKey(e);
+      if (key < bestKey || (key === bestKey && d < bestD)) {
+        best = e;
+        bestKey = key;
+        bestD = d;
+      }
+    }
+    if (best) return best;
+    const near = this.nearestEnemy(p, true);
+    const maxRange = Math.max(0, ...this.weapons.map((w) => this.rangeOf(w.def)));
+    return near && this.distanceTo(p, near) <= maxRange + 6 ? near : null;
+  }
+
+  private inFireArc(e: Enemy): boolean {
+    const p = this.robot.group.position;
+    const dist = Math.hypot(e.pos.x - p.x, e.pos.z - p.z);
+    const diff = Math.abs(angleDiff(Math.atan2(e.pos.x - p.x, e.pos.z - p.z), this.aimYaw));
+    const margin = Math.atan2(e.def.radius, Math.max(0.5, dist));
+    return diff <= THREE.MathUtils.degToRad(ROBOT.fireArc / 2) + margin;
+  }
+
+  /**
+   * 몸 방향 연출 (게임 규칙에는 영향 없음).
+   * 상체 회전을 켜면 다리는 이동 방향(또는 뒷걸음질 방향)을, 상체는 조준 방향을 향한다.
+   */
+  private updateBodyFacing(moveYaw: number | null, dt: number): void {
+    const g = this.robot.group;
+    if (!Battle.torsoAim) {
+      g.rotation.y = this.aimYaw;
+      this.legsYaw = this.aimYaw;
+      this.robot.setTorsoYaw(0);
+    } else {
+      if (moveYaw !== null) {
+        const back = moveYaw + Math.PI;
+        const target = Math.abs(angleDiff(moveYaw, this.aimYaw)) <= Math.PI / 2 ? moveYaw : back;
+        this.legsYaw = turnToward(this.legsYaw, target, Math.PI * 3 * dt);
+      } else {
+        this.legsYaw = turnToward(this.legsYaw, this.aimYaw, THREE.MathUtils.degToRad(ROBOT.turnSpeed) * dt);
+      }
+      g.rotation.y = this.legsYaw;
+      this.robot.setTorsoYaw(THREE.MathUtils.clamp(angleDiff(this.aimYaw, this.legsYaw), -Math.PI / 2, Math.PI / 2));
+    }
+    if (this.arcIndicator) {
+      this.arcIndicator.position.set(g.position.x, g.position.y + 0.06, g.position.z);
+      this.arcIndicator.rotation.y = this.aimYaw;
+    }
+  }
+
+  // ─── 이동 칩·지형 능력 ─────────────────────────────────
+
+  private fireRateMult(): number {
+    return 1;
+  }
+
+  /** 고수는 멈춰 있는 동안, 고지대에서는 늘 사거리가 늘어난다 */
+  private rangeOf(w: WeaponDef): number {
+    let r = w.range;
+    if (this.moveChip === 'hold' && !this.robotMoving) r *= MOVE_EFFECTS.holdRange;
+    if (this.highGround) r *= TERRAIN.highRange;
+    return r;
+  }
+
+  private damageRobot(amount: number): void {
+    if (this.finished) return;
+    if (this.moveChip === 'hold' && !this.robotMoving) amount *= MOVE_EFFECTS.holdDamageTaken;
+    this.lastHitAt = this.elapsed;
+    if (this.robotAcc.timer <= 0) this.robotAcc.timer = NUMBER_WINDOW;
+    this.robotAcc.raw += amount;
+    if (this.shield > 0) {
+      const absorbed = Math.min(this.shield, amount);
+      this.shield -= absorbed;
+      this.robotAcc.shield += absorbed;
+      amount -= absorbed;
+      this.shieldPulse = 1;
+      this.sfx.play('shieldHit');
+      if (amount <= 0) return;
+    }
+    this.hp -= amount;
+    this.robotAcc.hp += amount;
+    this.robotFlash = 1;
+    this.sfx.play('robotHit');
+    this.arena.addShake(Math.min(0.3, amount * 0.012));
+    if (this.hp <= 0) {
+      this.hp = 0;
+      this.robotDead = true;
+      const pos = this.robot.group.position;
+      this.effects.explosion(new THREE.Vector3(pos.x, pos.y + ROBOT_CHEST_Y, pos.z), 3.5, 0xffaa44);
+      this.sfx.play('bigExplosion');
+      this.arena.addShake(1.2);
+      if (!this.robot.playSpecial('death')) this.robot.group.visible = false;
+      this.finish(false, '기체 파괴');
+    }
+  }
+
+  private damageBase(amount: number): void {
+    if (this.finished || !this.world.base) return;
+    this.baseHp -= amount;
+    this.baseFlash = 1;
+    if (this.baseHp <= 0) {
+      this.baseHp = 0;
+      const b = this.world.base;
+      this.effects.explosion(new THREE.Vector3(b.x, (this.baseGroup?.position.y ?? 0) + 3, b.z), 6, 0xffaa44);
+      this.sfx.play('bigExplosion');
+      this.arena.addShake(1);
+      if (this.baseGroup) this.baseGroup.visible = false;
+      this.finish(false, '아군 기지 함락');
+    }
+  }
+
+  // ─── 무기 ──────────────────────────────────────────────
+
+  private updateWeapons(dt: number): void {
+    const p = this.robot.group.position;
+    for (const w of this.weapons) {
+      w.recoil = Math.max(0, w.recoil - dt * 6);
+      w.mesh.position.z = -w.recoil * 0.25;
+      const muzzlePos = w.muzzle.getWorldPosition(new THREE.Vector3());
+
+      if (w.def.fireMode === 'beam' || w.def.fireMode === 'flame') {
+        this.updateBeam(w, muzzlePos, dt);
+        continue;
+      }
+
+      w.cooldown -= dt * this.fireRateMult();
+      if (w.cooldown > 0) continue;
+      if (this.dash && w.def.fireMode === 'emp') {
+        w.cooldown = 0;
+        continue;
+      }
+      const targets = this.enemiesInRange(p, w.def, w.def.burst);
+      if (targets.length === 0) {
+        w.cooldown = 0;
+        continue;
+      }
+      w.cooldown = 1 / w.def.fireRate;
+      w.recoil = 1;
+
+      switch (w.def.fireMode) {
+        case 'bullet':
+          this.fireBullet(w.def, muzzlePos, targets[0]);
+          break;
+        case 'missile':
+          if (w.def.salvo) {
+            for (let i = 0; i < w.def.burst; i++) this.fireMissile(w.def, muzzlePos, targets[0]);
+          } else {
+            for (const t of targets) this.fireMissile(w.def, muzzlePos, t);
+          }
+          break;
+        case 'rail':
+          this.fireRail(w.def, muzzlePos, targets[0]);
+          break;
+        case 'mortar':
+          this.fireMortar(w.def, muzzlePos, targets[0]);
+          break;
+        case 'flak':
+          this.fireFlak(w.def, muzzlePos, targets[0]);
+          break;
+        case 'gauss':
+          this.fireGauss(w.def, muzzlePos, targets[0]);
+          break;
+        case 'emp':
+          this.fireEmp(w.def);
+          break;
+      }
+    }
+  }
+
+  private fireGauss(def: WeaponDef, from: THREE.Vector3, target: Enemy): void {
+    const p = this.robot.group.position;
+    const dir = new THREE.Vector3(target.pos.x - p.x, 0, target.pos.z - p.z).normalize();
+    const range = this.rangeOf(def);
+    const line = def.lineShot ?? { width: 1, falloff: 0 };
+    const hits: { e: Enemy; along: number }[] = [];
+    for (const e of this.enemies) {
+      if (!e.alive || e.def.flying) continue;
+      const rel = new THREE.Vector3(e.pos.x - p.x, 0, e.pos.z - p.z);
+      const along = rel.dot(dir);
+      if (along < 0 || along > range + e.def.radius) continue;
+      const side = rel.addScaledVector(dir, -along).length();
+      if (side <= line.width + e.def.radius) hits.push({ e, along });
+    }
+    hits.sort((a, b) => a.along - b.along);
+    hits.forEach((h, i) => this.damageEnemy(h.e, def.damage * Math.pow(1 - line.falloff, i), def.damageType, def.pierce));
+
+    const end = new THREE.Vector3(p.x + dir.x * range, from.y, p.z + dir.z * range);
+    this.effects.beam(from, end, def.color, 0.25, 0.4);
+    this.effects.beam(from, end, 0xffffff, 0.08, 0.25);
+    this.effects.flash(from, def.color, 0.8);
+    for (const h of hits) this.effects.sparks(this.hitPoint(h.e), def.color, 6);
+    this.arena.addShake(0.25);
+    this.sfx.play('rail');
+  }
+
+  private fireEmp(def: WeaponDef): void {
+    const p = this.robot.group.position;
+    for (const e of this.enemies) {
+      if (!e.alive) continue;
+      if (Math.hypot(e.pos.x - p.x, e.pos.z - p.z) - e.def.radius > def.aoeRadius) continue;
+      this.damageEnemy(e, def.damage, def.damageType, def.pierce);
+      if (e.alive && def.stun) e.stun = Math.max(e.stun, e.def.boss ? def.stun / 2 : def.stun);
+    }
+    this.effects.shockwave(new THREE.Vector3(p.x, p.y + 1.2, p.z), def.aoeRadius, def.color);
+    this.arena.addShake(0.15);
+    this.sfx.play('shieldHit');
+  }
+
+  private fireMortar(def: WeaponDef, from: THREE.Vector3, target: Enemy): void {
+    const mesh = new THREE.Mesh(enemyShotGeo, projectileMat(def.color));
+    mesh.position.copy(from);
+    this.arena.scene.add(mesh);
+    const to = new THREE.Vector3(target.pos.x, target.groundY + 0.1, target.pos.z);
+    const dist = from.distanceTo(to);
+    this.projectiles.push({
+      kind: 'mortar',
+      layer: 'ground',
+      arc: { from: from.clone(), to, t: 0, duration: dist / def.projectileSpeed, height: Math.max(4, dist * 0.45) },
+      mesh,
+      vel: new THREE.Vector3(),
+      speed: def.projectileSpeed,
+      target: null,
+      aim: to,
+      weapon: def,
+      damage: def.damage,
+      life: 10,
+      trail: 0,
+      done: false,
+    });
+    this.effects.flash(from, def.color, 0.5);
+    this.arena.addShake(0.05);
+    this.sfx.play('missile');
+  }
+
+  private fireFlak(def: WeaponDef, from: THREE.Vector3, target: Enemy): void {
+    const mesh = new THREE.Mesh(bulletGeo, projectileMat(def.color));
+    mesh.scale.setScalar(1.6);
+    mesh.position.copy(from);
+    this.arena.scene.add(mesh);
+    const aim = this.hitPoint(target);
+    this.projectiles.push({
+      kind: 'flak',
+      layer: 'air',
+      mesh,
+      vel: aim.clone().sub(from).normalize().multiplyScalar(def.projectileSpeed),
+      speed: def.projectileSpeed,
+      target,
+      aim,
+      weapon: def,
+      damage: def.damage,
+      life: 2,
+      trail: 0,
+      done: false,
+    });
+    this.effects.flash(from, def.color, 0.3);
+    this.sfx.play('autocannon');
+  }
+
+  private splash(at: THREE.Vector3, w: WeaponDef, damage: number, layer: TargetLayer): void {
+    for (const e of this.enemies) {
+      if (!e.alive || !layerMatches(layer, e)) continue;
+      const d = Math.hypot(e.pos.x - at.x, e.pos.z - at.z) - e.def.radius;
+      if (d > w.aoeRadius) continue;
+      const falloff = 1 - (0.5 * Math.max(0, d)) / w.aoeRadius;
+      this.damageEnemy(e, damage * falloff, w.damageType, w.pierce);
+    }
+  }
+
+  private flameTick(w: WeaponState, aimAt: Enemy): void {
+    const p = this.robot.group.position;
+    const dir = Math.atan2(aimAt.pos.x - p.x, aimAt.pos.z - p.z);
+    const half = ((w.def.coneAngle ?? 40) * Math.PI) / 360;
+    for (const e of this.enemies) {
+      if (!e.alive || e.def.flying) continue;
+      if (this.distanceTo(p, e) > this.rangeOf(w.def)) continue;
+      let diff = Math.atan2(e.pos.x - p.x, e.pos.z - p.z) - dir;
+      diff = Math.atan2(Math.sin(diff), Math.cos(diff));
+      if (Math.abs(diff) > half + Math.atan2(e.def.radius, Math.max(0.5, this.distanceTo(p, e)))) continue;
+      this.damageEnemy(e, w.def.damage, w.def.damageType, w.def.pierce);
+      if (w.def.burn && e.alive) {
+        e.burn = Math.max(e.burn, w.def.burn.duration);
+        e.burnDps = Math.max(e.burnDps, w.def.burn.dps);
+      }
+    }
+  }
+
+  private fireBullet(def: WeaponDef, from: THREE.Vector3, target: Enemy): void {
+    const mesh = new THREE.Mesh(bulletGeo, projectileMat(def.color));
+    mesh.position.copy(from);
+    this.arena.scene.add(mesh);
+    const aim = this.hitPoint(target);
+    this.projectiles.push({
+      kind: 'bullet',
+      layer: 'both',
+      mesh,
+      vel: aim.clone().sub(from).normalize().multiplyScalar(def.projectileSpeed),
+      speed: def.projectileSpeed,
+      target,
+      aim,
+      weapon: def,
+      damage: def.damage,
+      life: 2,
+      trail: 0,
+      done: false,
+    });
+    this.effects.flash(from, def.color, 0.25);
+    this.sfx.play('autocannon');
+  }
+
+  private fireMissile(def: WeaponDef, from: THREE.Vector3, target: Enemy): void {
+    const mesh = new THREE.Mesh(missileGeo, projectileMat(def.color));
+    mesh.position.copy(from);
+    this.arena.scene.add(mesh);
+    const aim = this.hitPoint(target);
+    const dir = aim.clone().sub(from).setY(0).normalize();
+    const vel = dir
+      .multiplyScalar(0.4)
+      .add(new THREE.Vector3((Math.random() - 0.5) * 0.8, 1, (Math.random() - 0.5) * 0.8))
+      .normalize()
+      .multiplyScalar(def.projectileSpeed * 0.6);
+    this.projectiles.push({
+      kind: 'missile',
+      layer: target.def.flying ? 'air' : 'ground',
+      mesh,
+      vel,
+      speed: def.projectileSpeed,
+      target,
+      aim,
+      weapon: def,
+      damage: def.damage,
+      life: 4,
+      trail: 0,
+      done: false,
+    });
+    this.sfx.play('missile');
+  }
+
+  private fireRail(def: WeaponDef, from: THREE.Vector3, target: Enemy): void {
+    const hit = this.hitPoint(target);
+    this.effects.beam(from, hit, def.color, 0.14, 0.3);
+    this.effects.beam(from, hit, 0xffffff, 0.05, 0.18);
+    this.effects.flash(from, def.color, 0.5);
+    this.effects.sparks(hit, def.color, 8);
+    this.arena.addShake(0.12);
+    this.sfx.play('rail');
+    this.damageEnemy(target, def.damage, def.damageType, def.pierce);
+  }
+
+  private updateBeam(w: WeaponState, from: THREE.Vector3, dt: number): void {
+    const flame = w.def.fireMode === 'flame';
+    const p = this.robot.group.position;
+    let t = w.beamTarget;
+    if (
+      !t ||
+      !t.alive ||
+      !t.visible ||
+      (this.dash && t !== this.dash.target) ||
+      this.distanceTo(p, t) > this.rangeOf(w.def) ||
+      (!w.def.omni && !this.inFireArc(t))
+    ) {
+      t = this.enemiesInRange(p, w.def, 1)[0] ?? null;
+    }
+    w.beamTarget = t;
+    if (!t) {
+      if (w.beam) w.beam.visible = false;
+      w.cooldown = Math.max(0, w.cooldown - dt);
+      return;
+    }
+
+    const hit = this.hitPoint(t);
+    if (w.beam) {
+      w.beam.visible = true;
+      setBeam(w.beam, from, hit, 0.06 + Math.random() * 0.03);
+    }
+    if (flame) this.effects.flame(from, hit, w.def.range);
+    w.cooldown -= dt * this.fireRateMult();
+    while (w.cooldown <= 0 && t.alive) {
+      if (flame) this.flameTick(w, t);
+      else this.damageEnemy(t, w.def.damage, w.def.damageType, w.def.pierce);
+      w.cooldown += 1 / w.def.fireRate;
+    }
+    if (w.cooldown < 0) w.cooldown = 0;
+    if (flame) {
+      this.sfx.play('flame');
+      return;
+    }
+    if (Math.random() < dt * 20) this.effects.sparks(hit, w.def.color, 2);
+    this.sfx.play('laser');
+  }
+
+  // ─── 적 ────────────────────────────────────────────────
+
+  private damageEnemy(e: Enemy, amount: number, type: DamageType, pierce: number): void {
+    if (!e.alive) return;
+    if (this.moveChip === 'charge' && this.distanceTo(this.robot.group.position, e) <= MOVE_EFFECTS.chargeRange) {
+      amount *= MOVE_EFFECTS.chargeDamage;
+    }
+    const hadShield = e.shield > 0;
+    const dealt = applyDamage(e, e.def.armor, amount, type, pierce);
+    e.acc.shield += dealt.shield;
+    e.acc.hp += dealt.hp;
+    e.acc.raw += amount;
+    if (e.acc.timer <= 0) e.acc.timer = NUMBER_WINDOW;
+    e.flash = 0.08;
+    e.aggro = 4;
+    if (hadShield) e.shieldPulse = 1;
+    if (!e.alerted) this.alert(e);
+    if (e === this.hq) this.raiseAlarm();
+    this.sfx.play(hadShield ? 'shieldHit' : 'hit');
+    if (e.hp <= 0) this.killEnemy(e);
+  }
+
+  private flushEnemyNumber(e: Enemy): void {
+    const a = e.acc;
+    const total = a.shield + a.hp;
+    if (this.numbers && a.raw > 0 && e.visible) {
+      const efficiency = total / a.raw;
+      const kind: NumberKind =
+        total >= 60 ? 'big' : a.hp < 0.01 && a.shield > 0 ? 'shield' : efficiency < 0.4 ? 'weak' : 'normal';
+      this.numbers.spawn(new THREE.Vector3(e.pos.x, e.groundY + e.model.barHeight + 0.2, e.pos.z), total, kind);
+    }
+    e.acc = newAcc();
+  }
+
+  private flushRobotNumber(): void {
+    const p = this.robot.group.position;
+    this.numbers?.spawn(new THREE.Vector3(p.x, p.y + 3.6, p.z), this.robotAcc.hp + this.robotAcc.shield, 'player');
+    this.robotAcc = newAcc();
+  }
+
+  private killEnemy(e: Enemy): void {
+    e.alive = false;
+    this.killed++;
+    this.flushEnemyNumber(e);
+    const big = e.def.radius > 1;
+    this.effects.explosion(this.hitPoint(e), e.def.radius * 1.6, big ? 0xffaa44 : e.def.color);
+    this.sfx.play(big ? 'bigExplosion' : 'explosion');
+    this.arena.addShake(big ? 0.5 : 0.05);
+    this.removeEnemy(e);
+  }
+
+  private removeEnemy(e: Enemy): void {
+    this.arena.scene.remove(e.model.group);
+    e.model.dispose();
+    this.arena.scene.remove(e.bar.group);
+    e.bar.dispose();
+  }
+
+  /** 적이 노릴 대상과 갈 곳 */
+  private goalOf(e: Enemy, rp: THREE.Vector3): { x: number; z: number; target: 'robot' | 'base' | null; reach: number } {
+    const robotReach = e.def.attackRange + e.def.radius + ROBOT.radius;
+    if (e.def.structure) return { x: rp.x, z: rp.z, target: e.alerted ? 'robot' : null, reach: robotReach };
+    if (e.mode === 'guard') return { x: e.home.x, z: e.home.z, target: null, reach: 1 };
+    const base = this.world.base;
+    if (e.mode === 'assault' && base && this.baseHp > 0) {
+      const dRobot = Math.hypot(rp.x - e.pos.x, rp.z - e.pos.z);
+      if (dRobot > 10 && e.aggro <= 0) {
+        return { x: base.x, z: base.z, target: 'base', reach: e.def.attackRange + e.def.radius + 3.6 };
+      }
+    }
+    return { x: rp.x, z: rp.z, target: 'robot', reach: robotReach };
+  }
+
+  private updateEnemies(dt: number): void {
+    const rp = this.robot.group.position;
+    for (const e of this.enemies) {
+      if (!e.alive) continue;
+      const def = e.def;
+
+      // 경계병: 로봇을 알아채는지 (수풀에 숨으면 거리가 절반)
+      if (!e.alerted && !this.robotDead) {
+        const detect = (def.structure ? def.attackRange + 3 : GUARD_DETECT) * (this.concealed ? TERRAIN.bushDetect : 1);
+        if (def.attackRange > 0 && Math.hypot(rp.x - e.pos.x, rp.z - e.pos.z) <= detect) this.alert(e);
+      }
+      e.aggro = Math.max(0, e.aggro - dt);
+
+      const goal = this.goalOf(e, rp);
+      const to = new THREE.Vector3(goal.x - e.pos.x, 0, goal.z - e.pos.z);
+      const d = to.length();
+      if (d > 1e-4) to.divideScalar(d);
+
+      const stunned = e.stun > 0;
+      if (stunned) {
+        e.stun -= dt;
+        if (e.visible && Math.random() < dt * 10) this.effects.sparks(this.hitPoint(e), 0x7aa8ff, 1);
+      }
+
+      if (!stunned && !this.robotDead && !def.structure && d > goal.reach * 0.9) {
+        const dir = def.flying ? to : this.world.steer(e.pos, to, def.radius);
+        e.pos.addScaledVector(dir, def.speed * dt);
+      }
+      const turnRate = def.model === 'tank' || def.model === 'juggernaut' ? 2.5 : 8;
+      if (!stunned && (!def.structure || goal.target) && (d > 0.5 || goal.target)) {
+        const faceX = goal.target === 'robot' ? rp.x - e.pos.x : to.x;
+        const faceZ = goal.target === 'robot' ? rp.z - e.pos.z : to.z;
+        if (def.model !== 'hq') e.model.group.rotation.y = lerpAngle(e.model.group.rotation.y, Math.atan2(faceX, faceZ), Math.min(1, dt * turnRate));
+      }
+
+      if (!stunned) e.cooldown -= dt;
+      const canHit = goal.target === 'base' || (goal.target === 'robot' && !this.dash);
+      if (!stunned && !this.finished && canHit && d <= goal.reach && e.cooldown <= 0 && def.attackDamage + (def.explode?.damage ?? 0) > 0) {
+        e.cooldown = def.attackCooldown;
+        this.enemyAttack(e, goal.target === 'base');
+      }
+
+      if (!e.alive) continue;
+      if (e.maxShield > 0 && !stunned) e.shield = Math.min(e.maxShield, e.shield + def.shieldRegen * this.hpScale * dt);
+
+      if (e.burn > 0) {
+        e.burn -= dt;
+        const dmg = e.burnDps * dt;
+        e.hp -= dmg;
+        e.acc.hp += dmg;
+        e.acc.raw += dmg;
+        if (e.acc.timer <= 0) e.acc.timer = NUMBER_WINDOW;
+        if (e.visible && Math.random() < dt * 8) this.effects.sparks(this.hitPoint(e), 0xff6a1a, 1);
+        if (e.hp <= 0) {
+          this.killEnemy(e);
+          continue;
+        }
+      } else if (def.hpRegen && e.hp < e.maxHp) {
+        e.hp = Math.min(e.maxHp, e.hp + def.hpRegen * this.hpScale * dt);
+        if (e.visible && Math.random() < dt * 4) this.effects.sparks(this.hitPoint(e), 0x3ddc84, 1);
+      }
+
+      // 보스는 로봇을 알아챈 뒤에만 부하를 부른다
+      if (def.summon && e.alerted && !this.finished && !stunned) {
+        e.summonTimer -= dt;
+        if (e.summonTimer <= 0) {
+          e.summonTimer = def.summon.interval;
+          this.summon(e);
+        }
+      }
+
+      if (e.acc.timer > 0) {
+        e.acc.timer -= dt;
+        if (e.acc.timer <= 0) this.flushEnemyNumber(e);
+      }
+      e.flash = Math.max(0, e.flash - dt);
+      e.model.setFlash(e.flash > 0);
+      if (e.visible) e.model.update(dt);
+      if (e.model.shield) {
+        e.shieldPulse = Math.max(0, e.shieldPulse - dt * 4);
+        const ratio = e.shield / e.maxShield;
+        e.model.shield.visible = ratio > 0.02;
+        setShieldOpacity(e.model.shield, 0.08 + ratio * 0.25 + e.shieldPulse * 0.35);
+        e.model.shield.scale.setScalar(1 + e.shieldPulse * 0.08);
+      }
+      if (def.flying || def.model === 'drone' || def.model === 'shielder') {
+        e.model.body.position.y = e.model.bobBase + Math.sin(this.elapsed * 4 + e.phase) * (def.flying ? 0.3 : 0.12);
+      }
+      if (def.explode) {
+        const beacon = e.model.group.getObjectByName('beacon');
+        if (beacon) beacon.visible = Math.sin(this.elapsed * (d < 6 ? 30 : 10)) > 0;
+      }
+    }
+
+    this.separateEnemies();
+    for (const e of this.enemies) {
+      if (!e.alive) continue;
+      e.groundY = this.world.height(e.pos.x, e.pos.z);
+      e.model.group.position.set(e.pos.x, e.groundY, e.pos.z);
+    }
+    this.enemies = this.enemies.filter((e) => e.alive);
+  }
+
+  private enemyAttack(e: Enemy, atBase: boolean): void {
+    const rp = this.robot.group.position;
+    const base = this.world.base;
+    if (e.def.explode) {
+      this.effects.explosion(this.hitPoint(e), e.def.explode.radius, 0xff5a36);
+      this.sfx.play('bigExplosion');
+      if (atBase) this.damageBase(e.def.explode.damage);
+      else {
+        this.arena.addShake(0.4);
+        this.damageRobot(e.def.explode.damage);
+      }
+      e.alive = false;
+      this.killed++;
+      this.removeEnemy(e);
+      return;
+    }
+    if (!e.def.ranged) {
+      if (atBase) this.damageBase(e.def.attackDamage);
+      else {
+        this.damageRobot(e.def.attackDamage);
+        this.effects.sparks(new THREE.Vector3(rp.x, rp.y + 1.5, rp.z), 0xffaa55, 3);
+      }
+      return;
+    }
+    const from = e.model.muzzle.getWorldPosition(new THREE.Vector3());
+    const aim =
+      atBase && base
+        ? new THREE.Vector3(base.x, (this.baseGroup?.position.y ?? 0) + 2.4, base.z)
+        : new THREE.Vector3(rp.x, rp.y + ROBOT_CHEST_Y, rp.z);
+    const heavy = e.def.model === 'tank' || e.def.model === 'juggernaut' || e.def.model === 'turret';
+    const speed = heavy ? 18 : 14;
+    const mesh = new THREE.Mesh(enemyShotGeo, projectileMat(heavy ? 0xff5522 : 0x7fd0ff));
+    mesh.position.copy(from);
+    if (heavy) mesh.scale.setScalar(e.def.model === 'juggernaut' ? 2 : 1.5);
+    this.arena.scene.add(mesh);
+    this.projectiles.push({
+      kind: 'enemy',
+      layer: 'both',
+      mesh,
+      vel: aim.clone().sub(from).normalize().multiplyScalar(speed),
+      speed,
+      target: null,
+      aim,
+      weapon: null,
+      damage: e.def.attackDamage,
+      life: 3,
+      trail: 0,
+      done: false,
+      toBase: atBase,
+    });
+    if (e.visible) this.effects.flash(from, 0xffaa55, heavy ? 0.6 : 0.3);
+    if (heavy && e.visible) this.arena.addShake(0.05);
+    if (e.visible) this.sfx.play('enemyShot');
+  }
+
+  /** 적끼리, 적과 로봇이 겹치지 않게 밀어낸다 (반경² 비례 질량, 구조물은 움직이지 않음). */
+  private separateEnemies(): void {
+    const list = this.enemies;
+    const rp = this.robot.group.position;
+    for (let i = 0; i < list.length; i++) {
+      const a = list[i];
+      if (!a.alive) continue;
+      for (let j = i + 1; j < list.length; j++) {
+        const b = list[j];
+        if (!b.alive || !!a.def.flying !== !!b.def.flying) continue;
+        if (a.def.structure && b.def.structure) continue;
+        const dx = b.pos.x - a.pos.x;
+        const dz = b.pos.z - a.pos.z;
+        const min = a.def.radius + b.def.radius;
+        const d2 = dx * dx + dz * dz;
+        if (d2 >= min * min || d2 < 1e-8) continue;
+        const d = Math.sqrt(d2);
+        const overlap = min - d;
+        let ma = a.def.radius ** 2;
+        let mb = b.def.radius ** 2;
+        if (a.def.structure) {
+          ma = 1;
+          mb = 0;
+        } else if (b.def.structure) {
+          ma = 0;
+          mb = 1;
+        }
+        const nx = dx / d;
+        const nz = dz / d;
+        a.pos.x -= nx * overlap * (mb / (ma + mb));
+        a.pos.z -= nz * overlap * (mb / (ma + mb));
+        b.pos.x += nx * overlap * (ma / (ma + mb));
+        b.pos.z += nz * overlap * (ma / (ma + mb));
+      }
+      if (a.def.structure) continue;
+      if (!this.robotDead && !this.dash && !a.def.flying) {
+        const dx = a.pos.x - rp.x;
+        const dz = a.pos.z - rp.z;
+        const min = a.def.radius + ROBOT.radius;
+        const d = Math.hypot(dx, dz);
+        if (d < min && d > 1e-4) {
+          a.pos.x = rp.x + (dx / d) * min;
+          a.pos.z = rp.z + (dz / d) * min;
+        }
+      }
+      if (!a.def.flying) this.world.collide(a.pos, a.def.radius);
+      else {
+        const lim = this.world.size - 1;
+        a.pos.x = THREE.MathUtils.clamp(a.pos.x, -lim, lim);
+        a.pos.z = THREE.MathUtils.clamp(a.pos.z, -lim, lim);
+      }
+    }
+  }
+
+  private updateBars(): void {
+    const q = this.arena.camera.quaternion;
+    for (const e of this.enemies) {
+      const damaged = e.hp < e.maxHp || (e.maxShield > 0 && e.shield < e.maxShield - 0.5);
+      e.bar.group.visible = damaged && e.visible;
+      if (!e.bar.group.visible) continue;
+      e.bar.group.position.set(e.pos.x, e.groundY + e.model.barHeight, e.pos.z);
+      e.bar.group.quaternion.copy(q);
+      e.bar.set(e.hp / e.maxHp, e.maxShield > 0 ? e.shield / e.maxShield : 0);
+    }
+  }
+
+  // ─── 투사체 ────────────────────────────────────────────
+
+  private updateProjectiles(dt: number): void {
+    const rp = this.robot.group.position;
+    for (const pr of this.projectiles) {
+      pr.life -= dt;
+      if (pr.arc) {
+        const a = pr.arc;
+        a.t += dt / a.duration;
+        if (a.t >= 1) {
+          pr.mesh.position.copy(a.to);
+          this.impact(pr);
+          continue;
+        }
+        pr.mesh.position.lerpVectors(a.from, a.to, a.t);
+        pr.mesh.position.y += Math.sin(a.t * Math.PI) * a.height;
+        pr.trail -= dt;
+        if (pr.trail <= 0) {
+          pr.trail = 0.05;
+          this.effects.smoke(pr.mesh.position);
+        }
+        continue;
+      }
+      if (pr.kind === 'enemy') {
+        if (!pr.toBase && !this.robotDead && !this.dash) pr.aim.set(rp.x, rp.y + ROBOT_CHEST_Y, rp.z);
+      } else if (pr.target?.alive) {
+        pr.aim.copy(this.hitPoint(pr.target));
+      }
+
+      const toAim = new THREE.Vector3().subVectors(pr.aim, pr.mesh.position);
+      const dist = toAim.length();
+      if (pr.kind === 'missile') {
+        pr.vel.lerp(toAim.clone().normalize().multiplyScalar(pr.speed), Math.min(1, dt * 3.5));
+        pr.trail -= dt;
+        if (pr.trail <= 0) {
+          pr.trail = 0.03;
+          this.effects.smoke(pr.mesh.position);
+        }
+      } else {
+        pr.vel.copy(toAim).normalize().multiplyScalar(pr.speed);
+      }
+
+      const stepLen = pr.vel.length() * dt;
+      if (dist <= stepLen + (pr.kind === 'missile' || pr.kind === 'flak' ? 0.4 : 0.25) || pr.life <= 0) {
+        pr.mesh.position.copy(pr.aim);
+        this.impact(pr);
+        continue;
+      }
+      pr.mesh.position.addScaledVector(pr.vel, dt);
+      if (pr.kind === 'missile') pr.mesh.lookAt(pr.mesh.position.clone().add(pr.vel));
+    }
+
+    const alive: Projectile[] = [];
+    for (const pr of this.projectiles) {
+      if (pr.done) this.arena.scene.remove(pr.mesh);
+      else alive.push(pr);
+    }
+    this.projectiles = alive;
+  }
+
+  private impact(pr: Projectile): void {
+    pr.done = true;
+    const at = pr.mesh.position;
+    switch (pr.kind) {
+      case 'bullet':
+        this.effects.sparks(at, pr.weapon!.color, 3);
+        if (pr.target?.alive) this.damageEnemy(pr.target, pr.damage, pr.weapon!.damageType, pr.weapon!.pierce);
+        break;
+      case 'missile':
+      case 'mortar':
+      case 'flak': {
+        const w = pr.weapon!;
+        this.effects.explosion(at, w.aoeRadius * (pr.kind === 'mortar' ? 0.9 : 0.7), w.color);
+        this.sfx.play(pr.kind === 'mortar' ? 'bigExplosion' : 'explosion');
+        this.arena.addShake(pr.kind === 'mortar' ? 0.2 : 0.06);
+        this.splash(at, w, pr.damage, pr.layer);
+        break;
+      }
+      case 'enemy': {
+        const rp = this.robot.group.position;
+        this.effects.sparks(at, 0xffaa55, 4);
+        if (pr.toBase) {
+          const b = this.world.base;
+          if (b && Math.hypot(at.x - b.x, at.z - b.z) < 4.5) this.damageBase(pr.damage);
+        } else if (!this.robotDead && !this.dash && Math.hypot(at.x - rp.x, at.z - rp.z) < 1.8) {
+          this.damageRobot(pr.damage);
+        }
+        break;
+      }
+    }
+  }
+
+  // ─── 조회 도우미 ───────────────────────────────────────
+
+  private hitPoint(e: Enemy): THREE.Vector3 {
+    return new THREE.Vector3(e.pos.x, e.groundY + e.model.hitHeight, e.pos.z);
+  }
+
+  private distXZ(a: THREE.Vector3, b: { x: number; z: number }): number {
+    return Math.hypot(a.x - b.x, a.z - b.z);
+  }
+
+  /** 로봇에서 적 표면까지의 수평 거리 */
+  private distanceTo(p: THREE.Vector3, e: Enemy): number {
+    return Math.hypot(e.pos.x - p.x, e.pos.z - p.z) - e.def.radius;
+  }
+
+  private nearestEnemy(p: THREE.Vector3, visibleOnly: boolean): Enemy | null {
+    let best: Enemy | null = null;
+    let bestD = Infinity;
+    for (const e of this.enemies) {
+      if (!e.alive || (visibleOnly && !e.visible)) continue;
+      const d = this.distanceTo(p, e);
+      if (d < bestD) {
+        bestD = d;
+        best = e;
+      }
+    }
+    return best;
+  }
+
+  /** 무기가 노릴 수 있는 보이는 적을 조준 칩 우선순위대로 max개 고른다 (동률이면 가까운 순). */
+  private enemiesInRange(p: THREE.Vector3, w: WeaponDef, max: number): Enemy[] {
+    const list: { e: Enemy; d: number; key: number }[] = [];
+    const minRange = w.minRange ?? 0;
+    for (const e of this.enemies) {
+      if (!e.alive || !e.visible || !layerMatches(w.targets, e)) continue;
+      if (this.dash && e !== this.dash.target) continue;
+      if (!w.omni && !this.inFireArc(e)) continue;
+      const d = this.distanceTo(p, e);
+      if (d <= this.rangeOf(w) && d >= minRange) list.push({ e, d, key: this.priorityKey(e) });
+    }
+    list.sort((a, b) => a.key - b.key || a.d - b.d);
+    return list.slice(0, max).map((x) => x.e);
+  }
+
+  /** 작을수록 먼저 조준한다. 구조물은 움직이는 적보다 뒤로 미룬다 */
+  private priorityKey(e: Enemy): number {
+    const structure = e.def.structure ? 1e6 : 0;
+    switch (this.targetChip) {
+      case 'strongest':
+        return structure - (e.hp + e.shield);
+      case 'weakest':
+        return structure + e.hp + e.shield;
+      case 'shielded':
+        return structure + (e.shield > 0 ? 0 : 1);
+      default:
+        return structure;
+    }
+  }
+}
