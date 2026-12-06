@@ -1,10 +1,11 @@
 import * as THREE from 'three';
 import type { Arena } from '../engine/Arena';
-import { buildEnemy, makeShieldMaterial, setShieldOpacity, type EnemyModel, type RobotModel } from '../engine/models';
+import { buildEnemy, buildRobot, makeShieldMaterial, setShieldOpacity, type EnemyModel, type RobotModel } from '../engine/models';
 import { Effects, makeBeam, setBeam } from '../engine/effects';
 import { HealthBar } from '../engine/HealthBar';
 import { DamageNumbers, type NumberKind } from '../engine/DamageNumbers';
 import { ENEMY_MAP } from '../data/enemies';
+import { WEAPON_MAP } from '../data/weapons';
 import { ROBOT, SLOTS } from '../data/robot';
 import type { Sfx } from '../audio/sfx';
 import { applyDamage } from './damage';
@@ -59,6 +60,12 @@ const HACK_RANGE = 3.6;
 const EXTRACT_RANGE = 5;
 /** 아군 기지 주변 수리 (초당, 반경) */
 const BASE_REPAIR = { rate: 12, range: 10 };
+/**
+ * 방어 작전의 지원 로봇: 아군 기지 주변(반경 leash, 화면에는 표시하지 않음)을 돌아다니며
+ * 기관포(강화·연구 없는 Lv1) 두 정으로 적을 자동 공격한다. 파괴되면 respawn초 뒤 기지에서 다시 나온다.
+ */
+const ALLY = { hp: 350, speed: 4.2, radius: 0.75, scale: 0.8, leash: 16, respawn: 20, vision: 18 };
+
 /** 아군 기지 시야 */
 const BASE_VISION = 22;
 /** 보급품 */
@@ -158,6 +165,8 @@ interface Enemy {
   alerted: boolean;
   /** 로봇에게 공격받은 뒤 로봇을 노리는 남은 시간 (assault용) */
   aggro: number;
+  /** 지원 로봇에게 공격받은 뒤 지원 로봇을 노리는 남은 시간 */
+  allyAggro: number;
   /** 작전 목표(적 기지) 수비대: 알아채면 기지 경보가 울린다 */
   siteGuard: boolean;
   /** 지금 시야 안에 있는지 */
@@ -192,6 +201,10 @@ interface Projectile {
   done: boolean;
   /** 적 탄이 아군 기지를 노리는지 */
   toBase?: boolean;
+  /** 적 탄이 지원 로봇을 노리는지 */
+  toAlly?: boolean;
+  /** 지원 로봇이 쏜 탄 */
+  fromAlly?: boolean;
 }
 
 interface Terminal {
@@ -212,6 +225,7 @@ export type MarkerKind =
   | 'terminal'
   | 'terminal-done'
   | 'base'
+  | 'ally'
   | 'extract'
   | 'repair'
   | 'cache'
@@ -325,6 +339,24 @@ export class Battle {
   private radarTimer = RADAR_INTERVAL;
   private radarShow = 0;
   private arrow: THREE.Mesh;
+  /** 방어 작전의 지원 로봇 */
+  private ally: {
+    model: RobotModel;
+    pos: THREE.Vector3;
+    hp: number;
+    alive: boolean;
+    respawn: number;
+    cooldown: number;
+    yaw: number;
+    walkPhase: number;
+    walk: number;
+    wander: THREE.Vector3;
+    wanderTimer: number;
+    flash: number;
+    bar: HealthBar;
+    ring: THREE.Mesh;
+    target: Enemy | null;
+  } | null = null;
   private objective: { x: number; z: number } | null = null;
 
   constructor(
@@ -452,6 +484,7 @@ export class Battle {
     if (m.type === 'defend' && this.world.base) {
       this.baseHp = this.baseMaxHp = m.baseHp ?? 2000;
       this.buildAlliedBase(this.world.base);
+      this.buildAlly(this.world.base);
     }
 
     for (const g of this.stage.groups ?? []) {
@@ -558,6 +591,165 @@ export class Battle {
     w.addObstacle({ x: at.x, z: at.z, r: 3.6, kind: 'rock' });
   }
 
+  private buildAlly(base: THREE.Vector3): void {
+    const model = buildRobot('classic');
+    model.setLoadout({ armL: 'autocannon', armR: 'autocannon', shoulder: null, shoulder2: null, core: null });
+    model.group.scale.setScalar(ALLY.scale);
+    const pos = this.world.freeSpot(base.x + 6, base.z + 2, ALLY.radius);
+    model.group.position.set(pos.x, this.world.height(pos.x, pos.z), pos.z);
+    this.arena.scene.add(model.group);
+    // 발밑의 파란 고리로 아군임을 표시한다 (활동 범위는 표시하지 않음)
+    const ring = new THREE.Mesh(
+      new THREE.RingGeometry(1.1, 1.35, 32).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({ color: 0x5ce1ff, transparent: true, opacity: 0.6, depthWrite: false }),
+    );
+    this.arena.scene.add(ring);
+    const bar = new HealthBar(1.4, false);
+    this.arena.scene.add(bar.group);
+    this.ally = {
+      model,
+      pos,
+      hp: ALLY.hp,
+      alive: true,
+      respawn: 0,
+      cooldown: 0,
+      yaw: Math.PI,
+      walkPhase: 0,
+      walk: 0,
+      wander: pos.clone(),
+      wanderTimer: 0,
+      flash: 0,
+      bar,
+      ring,
+      target: null,
+    };
+  }
+
+  /** 지원 로봇: 기지 주변을 돌아다니다 범위 안의 적을 기관포로 쏜다 */
+  private updateAlly(dt: number): void {
+    const a = this.ally;
+    const base = this.world.base;
+    if (!a || !base) return;
+    const g = a.model.group;
+    if (!a.alive) {
+      a.respawn -= dt;
+      if (a.respawn <= 0 && !this.finished) {
+        // 기지에서 수리를 마치고 다시 나온다
+        a.alive = true;
+        a.hp = ALLY.hp;
+        a.pos.copy(this.world.freeSpot(base.x + 5, base.z + 3, ALLY.radius));
+        g.visible = a.ring.visible = true;
+        this.say('지원 로봇 재출격', 'info');
+      }
+      return;
+    }
+    const gun = WEAPON_MAP.autocannon;
+    const range = gun.range;
+
+    // 목표: 기지 활동 범위 근처(범위 + 사거리)에 있는 가장 가까운 적
+    let target: Enemy | null = null;
+    let best = Infinity;
+    for (const e of this.enemies) {
+      if (!e.alive || Math.hypot(e.pos.x - base.x, e.pos.z - base.z) > ALLY.leash + range) continue;
+      const d = Math.hypot(e.pos.x - a.pos.x, e.pos.z - a.pos.z) - e.def.radius;
+      if (d < best && d <= ALLY.vision + range) {
+        best = d;
+        target = e;
+      }
+    }
+    a.target = target;
+
+    // 이동: 적이 있으면 사거리 70% 거리까지 다가가고, 없으면 범위 안의 아무 곳이나 돌아다닌다
+    let goal: THREE.Vector3;
+    if (target) {
+      const dir = new THREE.Vector3(a.pos.x - target.pos.x, 0, a.pos.z - target.pos.z).normalize();
+      goal = new THREE.Vector3(target.pos.x, 0, target.pos.z).addScaledVector(dir, range * 0.7 + target.def.radius);
+    } else {
+      a.wanderTimer -= dt;
+      if (a.wanderTimer <= 0 || Math.hypot(a.wander.x - a.pos.x, a.wander.z - a.pos.z) < 1) {
+        a.wanderTimer = 3 + Math.random() * 3;
+        const ang = Math.random() * Math.PI * 2;
+        const r = 5 + Math.random() * (ALLY.leash - 5);
+        a.wander = this.world.freeSpot(base.x + Math.cos(ang) * r, base.z + Math.sin(ang) * r, ALLY.radius);
+      }
+      goal = a.wander;
+    }
+    // 활동 범위 밖의 목표 지점은 범위 경계로 당긴다
+    const gx = goal.x - base.x;
+    const gz = goal.z - base.z;
+    const gd = Math.hypot(gx, gz);
+    if (gd > ALLY.leash) goal = new THREE.Vector3(base.x + (gx / gd) * ALLY.leash, 0, base.z + (gz / gd) * ALLY.leash);
+
+    const to = new THREE.Vector3(goal.x - a.pos.x, 0, goal.z - a.pos.z);
+    const dist = to.length();
+    let moving = false;
+    if (dist > 0.6) {
+      to.divideScalar(dist);
+      const dir = this.world.steer(a.pos, to, ALLY.radius);
+      a.pos.addScaledVector(dir, Math.min(dist, ALLY.speed * dt));
+      moving = true;
+    }
+    this.world.collide(a.pos, ALLY.radius);
+    // 기지에서 너무 멀어지지 않게 (밀려나도 범위 안으로)
+    const dx = a.pos.x - base.x;
+    const dz = a.pos.z - base.z;
+    const dd = Math.hypot(dx, dz);
+    if (dd > ALLY.leash + 1) {
+      a.pos.x = base.x + (dx / dd) * (ALLY.leash + 1);
+      a.pos.z = base.z + (dz / dd) * (ALLY.leash + 1);
+    }
+
+    // 방향: 적이 있으면 적을, 없으면 이동 방향을 본다
+    const faceYaw = target
+      ? Math.atan2(target.pos.x - a.pos.x, target.pos.z - a.pos.z)
+      : moving
+        ? Math.atan2(to.x, to.z)
+        : a.yaw;
+    a.yaw = turnToward(a.yaw, faceYaw, Math.PI * 1.5 * dt);
+    g.position.set(a.pos.x, this.world.height(a.pos.x, a.pos.z), a.pos.z);
+    g.rotation.y = a.yaw;
+    a.walk += ((moving ? 1 : 0) - a.walk) * Math.min(1, dt * 8);
+    if (moving) a.walkPhase += dt * 10;
+    a.model.animateWalk(a.walkPhase, a.walk);
+    a.flash = Math.max(0, a.flash - dt * 5);
+    a.model.setHitFlash(a.flash);
+    a.model.update(dt);
+    g.updateMatrixWorld(true);
+    a.ring.position.set(a.pos.x, g.position.y + 0.07, a.pos.z);
+
+    // 사격: 정면 ±40° 안, 사거리 안이면 두 팔의 기관포를 번갈아 쏜다
+    a.cooldown -= dt;
+    if (target && a.cooldown <= 0) {
+      const d = Math.hypot(target.pos.x - a.pos.x, target.pos.z - a.pos.z) - target.def.radius;
+      const facing = Math.abs(angleDiff(faceYaw, a.yaw)) < THREE.MathUtils.degToRad(40);
+      if (d <= range && facing) {
+        a.cooldown = 1 / (gun.fireRate * 2);
+        const meshes = [a.model.weaponMeshes.armL, a.model.weaponMeshes.armR].filter(Boolean) as THREE.Object3D[];
+        const mesh = meshes[Math.floor(this.elapsed * gun.fireRate * 2) % meshes.length];
+        const muzzle = (mesh?.userData.muzzle as THREE.Object3D | undefined) ?? g;
+        this.fireBullet(gun, muzzle.getWorldPosition(new THREE.Vector3()), target, true);
+      }
+    }
+  }
+
+  private damageAlly(amount: number): void {
+    const a = this.ally;
+    if (!a || !a.alive || this.finished) return;
+    a.hp -= amount;
+    a.flash = 1;
+    this.sfx.play('hit');
+    if (a.hp <= 0) {
+      a.hp = 0;
+      a.alive = false;
+      a.respawn = ALLY.respawn;
+      a.model.group.visible = a.ring.visible = false;
+      a.bar.group.visible = false;
+      this.effects.explosion(new THREE.Vector3(a.pos.x, a.model.group.position.y + 1.5, a.pos.z), 2.5, 0xffaa44);
+      this.sfx.play('bigExplosion');
+      this.say(`지원 로봇 파괴 · ${ALLY.respawn}초 뒤 재출격`, 'warn');
+    }
+  }
+
   // ─── 매 프레임 ─────────────────────────────────────────
 
   update(dt: number): void {
@@ -656,6 +848,7 @@ export class Battle {
       if (!k.taken && w.isExplored(k.pos.x, k.pos.z)) markers.push({ x: k.pos.x, z: k.pos.z, kind: k.kind });
     }
     if (w.base) markers.push({ x: w.base.x, z: w.base.z, kind: 'base' });
+    if (this.ally?.alive) markers.push({ x: this.ally.pos.x, z: this.ally.pos.z, kind: 'ally' });
     if (this.itemFound) markers.push({ x: w.start.x, z: w.start.z, kind: 'extract' });
     return {
       world: w,
@@ -689,6 +882,12 @@ export class Battle {
       scene.remove(this.baseBar.group);
       this.baseBar.dispose();
     }
+    if (this.ally) {
+      scene.remove(this.ally.model.group, this.ally.ring, this.ally.bar.group);
+      this.ally.ring.geometry.dispose();
+      (this.ally.ring.material as THREE.Material).dispose();
+      this.ally.bar.dispose();
+    }
     scene.remove(this.arrow);
     this.arrow.geometry.dispose();
     (this.arrow.material as THREE.Material).dispose();
@@ -721,6 +920,7 @@ export class Battle {
       this.updateRobot(dt);
       this.updateWeapons(dt);
       this.updateMission(dt);
+      this.updateAlly(dt);
     }
     this.visionTimer -= dt;
     if (this.visionTimer <= 0) {
@@ -897,6 +1097,7 @@ export class Battle {
       home: pos.clone(),
       alerted: mode !== 'guard',
       aggro: 0,
+      allyAggro: 0,
       siteGuard,
       visible: this.world.isVisible(pos.x, pos.z, def.radius),
     };
@@ -1638,7 +1839,7 @@ export class Battle {
     }
   }
 
-  private fireBullet(def: WeaponDef, from: THREE.Vector3, target: Enemy): void {
+  private fireBullet(def: WeaponDef, from: THREE.Vector3, target: Enemy, fromAlly = false): void {
     const mesh = new THREE.Mesh(bulletGeo, projectileMat(def.color));
     mesh.position.copy(from);
     this.arena.scene.add(mesh);
@@ -1656,6 +1857,7 @@ export class Battle {
       life: 2,
       trail: 0,
       done: false,
+      fromAlly,
     });
     this.effects.flash(from, def.color, 0.25);
     this.sfx.play('autocannon');
@@ -1744,9 +1946,9 @@ export class Battle {
 
   // ─── 적 ────────────────────────────────────────────────
 
-  private damageEnemy(e: Enemy, amount: number, type: DamageType, pierce: number): void {
+  private damageEnemy(e: Enemy, amount: number, type: DamageType, pierce: number, fromAlly = false): void {
     if (!e.alive) return;
-    if (this.moveChip === 'charge' && this.distanceTo(this.robot.group.position, e) <= MOVE_EFFECTS.chargeRange) {
+    if (!fromAlly && this.moveChip === 'charge' && this.distanceTo(this.robot.group.position, e) <= MOVE_EFFECTS.chargeRange) {
       amount *= MOVE_EFFECTS.chargeDamage;
     }
     const hadShield = e.shield > 0;
@@ -1756,7 +1958,9 @@ export class Battle {
     e.acc.raw += amount;
     if (e.acc.timer <= 0) e.acc.timer = NUMBER_WINDOW;
     e.flash = 0.08;
-    e.aggro = 4;
+    // 맞은 적은 쏜 쪽(로봇 / 지원 로봇)을 잠시 노린다
+    if (fromAlly) e.allyAggro = 4;
+    else e.aggro = 4;
     if (hadShield) e.shieldPulse = 1;
     if (!e.alerted) this.alert(e);
     if (e === this.hq) this.raiseAlarm();
@@ -1801,13 +2005,18 @@ export class Battle {
   }
 
   /** 적이 노릴 대상과 갈 곳 */
-  private goalOf(e: Enemy, rp: THREE.Vector3): { x: number; z: number; target: 'robot' | 'base' | null; reach: number } {
+  private goalOf(e: Enemy, rp: THREE.Vector3): { x: number; z: number; target: 'robot' | 'base' | 'ally' | null; reach: number } {
     const robotReach = e.def.attackRange + e.def.radius + ROBOT.radius;
     if (e.def.structure) return { x: rp.x, z: rp.z, target: e.alerted ? 'robot' : null, reach: robotReach };
     if (e.mode === 'guard') return { x: e.home.x, z: e.home.z, target: null, reach: 1 };
     const base = this.world.base;
     if (e.mode === 'assault' && base && this.baseHp > 0) {
       const dRobot = Math.hypot(rp.x - e.pos.x, rp.z - e.pos.z);
+      // 지원 로봇이 가까이 있거나 지원 로봇에게 맞았으면 (로봇에게 맞은 게 아니라면) 지원 로봇을 노린다
+      const a = this.ally;
+      if (a?.alive && e.aggro <= 0 && (e.allyAggro > 0 || Math.hypot(a.pos.x - e.pos.x, a.pos.z - e.pos.z) < 7) && dRobot > 10) {
+        return { x: a.pos.x, z: a.pos.z, target: 'ally', reach: e.def.attackRange + e.def.radius + ALLY.radius };
+      }
       if (dRobot > 10 && e.aggro <= 0) {
         return { x: base.x, z: base.z, target: 'base', reach: e.def.attackRange + e.def.radius + 3.6 };
       }
@@ -1827,6 +2036,7 @@ export class Battle {
         if (def.attackRange > 0 && Math.hypot(rp.x - e.pos.x, rp.z - e.pos.z) <= detect) this.alert(e);
       }
       e.aggro = Math.max(0, e.aggro - dt);
+      e.allyAggro = Math.max(0, e.allyAggro - dt);
 
       const goal = this.goalOf(e, rp);
       const to = new THREE.Vector3(goal.x - e.pos.x, 0, goal.z - e.pos.z);
@@ -1845,16 +2055,16 @@ export class Battle {
       }
       const turnRate = def.model === 'tank' || def.model === 'juggernaut' ? 2.5 : 8;
       if (!stunned && (!def.structure || goal.target) && (d > 0.5 || goal.target)) {
-        const faceX = goal.target === 'robot' ? rp.x - e.pos.x : to.x;
-        const faceZ = goal.target === 'robot' ? rp.z - e.pos.z : to.z;
+        const faceX = goal.target === 'robot' ? rp.x - e.pos.x : goal.target === 'ally' ? goal.x - e.pos.x : to.x;
+        const faceZ = goal.target === 'robot' ? rp.z - e.pos.z : goal.target === 'ally' ? goal.z - e.pos.z : to.z;
         if (def.model !== 'hq') e.model.group.rotation.y = lerpAngle(e.model.group.rotation.y, Math.atan2(faceX, faceZ), Math.min(1, dt * turnRate));
       }
 
       if (!stunned) e.cooldown -= dt;
-      const canHit = goal.target === 'base' || (goal.target === 'robot' && !this.dash);
+      const canHit = goal.target === 'base' || goal.target === 'ally' || (goal.target === 'robot' && !this.dash);
       if (!stunned && !this.finished && canHit && d <= goal.reach && e.cooldown <= 0 && def.attackDamage + (def.explode?.damage ?? 0) > 0) {
         e.cooldown = def.attackCooldown;
-        this.enemyAttack(e, goal.target === 'base');
+        this.enemyAttack(e, goal.target === 'base' ? 'base' : goal.target === 'ally' ? 'ally' : 'robot');
       }
 
       if (!e.alive) continue;
@@ -1918,13 +2128,16 @@ export class Battle {
     this.enemies = this.enemies.filter((e) => e.alive);
   }
 
-  private enemyAttack(e: Enemy, atBase: boolean): void {
+  private enemyAttack(e: Enemy, at: 'robot' | 'base' | 'ally'): void {
+    const atBase = at === 'base';
+    const atAlly = at === 'ally' && !!this.ally;
     const rp = this.robot.group.position;
     const base = this.world.base;
     if (e.def.explode) {
       this.effects.explosion(this.hitPoint(e), e.def.explode.radius, 0xff5a36);
       this.sfx.play('bigExplosion');
       if (atBase) this.damageBase(e.def.explode.damage);
+      else if (atAlly) this.damageAlly(e.def.explode.damage);
       else {
         this.arena.addShake(0.4);
         this.damageRobot(e.def.explode.damage);
@@ -1936,6 +2149,7 @@ export class Battle {
     }
     if (!e.def.ranged) {
       if (atBase) this.damageBase(e.def.attackDamage);
+      else if (atAlly) this.damageAlly(e.def.attackDamage);
       else {
         this.damageRobot(e.def.attackDamage);
         this.effects.sparks(new THREE.Vector3(rp.x, rp.y + 1.5, rp.z), 0xffaa55, 3);
@@ -1946,7 +2160,9 @@ export class Battle {
     const aim =
       atBase && base
         ? new THREE.Vector3(base.x, (this.baseGroup?.position.y ?? 0) + 2.4, base.z)
-        : new THREE.Vector3(rp.x, rp.y + ROBOT_CHEST_Y, rp.z);
+        : atAlly
+          ? new THREE.Vector3(this.ally!.pos.x, this.ally!.model.group.position.y + 1.6, this.ally!.pos.z)
+          : new THREE.Vector3(rp.x, rp.y + ROBOT_CHEST_Y, rp.z);
     const heavy = e.def.model === 'tank' || e.def.model === 'juggernaut' || e.def.model === 'turret';
     const speed = heavy ? 18 : 14;
     const mesh = new THREE.Mesh(enemyShotGeo, projectileMat(heavy ? 0xff5522 : 0x7fd0ff));
@@ -1967,6 +2183,7 @@ export class Battle {
       trail: 0,
       done: false,
       toBase: atBase,
+      toAlly: atAlly,
     });
     if (e.visible) this.effects.flash(from, 0xffaa55, heavy ? 0.6 : 0.3);
     if (heavy && e.visible) this.arena.addShake(0.05);
@@ -2018,6 +2235,17 @@ export class Battle {
           a.pos.z = rp.z + (dz / d) * min;
         }
       }
+      const ally = this.ally;
+      if (ally?.alive && !a.def.flying) {
+        const dx = a.pos.x - ally.pos.x;
+        const dz = a.pos.z - ally.pos.z;
+        const min = a.def.radius + ALLY.radius;
+        const d = Math.hypot(dx, dz);
+        if (d < min && d > 1e-4) {
+          a.pos.x = ally.pos.x + (dx / d) * min;
+          a.pos.z = ally.pos.z + (dz / d) * min;
+        }
+      }
       if (!a.def.flying) this.world.collide(a.pos, a.def.radius);
       else {
         const lim = this.world.size - 1;
@@ -2029,6 +2257,15 @@ export class Battle {
 
   private updateBars(): void {
     const q = this.arena.camera.quaternion;
+    const a = this.ally;
+    if (a) {
+      a.bar.group.visible = a.alive && a.hp < ALLY.hp;
+      if (a.bar.group.visible) {
+        a.bar.group.position.set(a.pos.x, a.model.group.position.y + 3.2, a.pos.z);
+        a.bar.group.quaternion.copy(q);
+        a.bar.set(a.hp / ALLY.hp, 0);
+      }
+    }
     for (const e of this.enemies) {
       const damaged = e.hp < e.maxHp || (e.maxShield > 0 && e.shield < e.maxShield - 0.5);
       e.bar.group.visible = damaged && e.visible;
@@ -2063,7 +2300,9 @@ export class Battle {
         continue;
       }
       if (pr.kind === 'enemy') {
-        if (!pr.toBase && !this.robotDead && !this.dash) pr.aim.set(rp.x, rp.y + ROBOT_CHEST_Y, rp.z);
+        if (pr.toAlly) {
+          if (this.ally?.alive) pr.aim.set(this.ally.pos.x, this.ally.model.group.position.y + 1.6, this.ally.pos.z);
+        } else if (!pr.toBase && !this.robotDead && !this.dash) pr.aim.set(rp.x, rp.y + ROBOT_CHEST_Y, rp.z);
       } else if (pr.target?.alive) {
         pr.aim.copy(this.hitPoint(pr.target));
       }
@@ -2105,7 +2344,7 @@ export class Battle {
     switch (pr.kind) {
       case 'bullet':
         this.effects.sparks(at, pr.weapon!.color, 3);
-        if (pr.target?.alive) this.damageEnemy(pr.target, pr.damage, pr.weapon!.damageType, pr.weapon!.pierce);
+        if (pr.target?.alive) this.damageEnemy(pr.target, pr.damage, pr.weapon!.damageType, pr.weapon!.pierce, pr.fromAlly);
         break;
       case 'missile':
       case 'mortar':
@@ -2120,7 +2359,10 @@ export class Battle {
       case 'enemy': {
         const rp = this.robot.group.position;
         this.effects.sparks(at, 0xffaa55, 4);
-        if (pr.toBase) {
+        if (pr.toAlly) {
+          const a = this.ally;
+          if (a?.alive && Math.hypot(at.x - a.pos.x, at.z - a.pos.z) < 1.6) this.damageAlly(pr.damage);
+        } else if (pr.toBase) {
           const b = this.world.base;
           if (b && Math.hypot(at.x - b.x, at.z - b.z) < 4.5) this.damageBase(pr.damage);
         } else if (!this.robotDead && !this.dash && Math.hypot(at.x - rp.x, at.z - rp.z) < 1.8) {

@@ -11,6 +11,7 @@ const MARKER_STYLE: Record<MarkerKind, { color: string; size: number; shape: 'do
   terminal: { color: '#ffd166', size: 4, shape: 'diamond' },
   'terminal-done': { color: '#6b7280', size: 3.5, shape: 'diamond' },
   base: { color: '#5ce1ff', size: 5.5, shape: 'square' },
+  ally: { color: '#8ff0ff', size: 2.6, shape: 'dot' },
   extract: { color: '#3ddc84', size: 6, shape: 'ring' },
   repair: { color: '#3ddc84', size: 3, shape: 'cross' },
   cache: { color: '#ffc23d', size: 2.6, shape: 'square' },
