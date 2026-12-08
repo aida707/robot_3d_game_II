@@ -405,6 +405,8 @@ export class Battle {
     robot.group.rotation.set(0, Math.PI, 0);
     robot.group.visible = true;
     robot.setLoadout(setup.loadout);
+    robot.setLegVisible('legL', true);
+    robot.setLegVisible('legR', true);
     robot.group.updateMatrixWorld(true);
     moveInput.clear();
 
@@ -1692,6 +1694,7 @@ export class Battle {
       if (this.arcIndicator && !this.weapons.some((w) => !w.def.omni)) this.arcIndicator.visible = false;
       this.say(`${pt.label} 파괴!${lost.length ? ` ${lost.map((w) => w.def.name).join(', ')} 상실` : ''}`, 'warn');
     } else {
+      this.robot.setLegVisible(pt.id as 'legL' | 'legR', false);
       this.say(this.legSpeed > 0 ? `${pt.label} 파괴! 이동 속도 -50%` : `${pt.label} 파괴! 양다리를 잃어 이동 불가`, 'warn');
     }
   }

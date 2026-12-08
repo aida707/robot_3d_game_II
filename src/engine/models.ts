@@ -222,6 +222,8 @@ export interface RobotModel {
   resetPose(): void;
   /** 다리(몸 전체) 방향에 대한 상체 비틀림(라디안). 0이면 정면. 연출 전용 */
   setTorsoYaw(yaw: number): void;
+  /** 다리를 보이거나 감춘다 (부서진 다리). 다음 전투를 위해 true로 되돌릴 수 있다 */
+  setLegVisible(side: 'legL' | 'legR', visible: boolean): void;
 }
 
 const SPECIAL_CLIPS = { victory: /dance|victory|cheer|yes/i, death: /death|die/i };
@@ -273,9 +275,10 @@ export function buildModelRobot(inst: ModelInstance, asset: ModelAsset): RobotMo
   const armX = asset.mountBone ? halfW * 1.04 : halfW * 0.9;
   const armY = asset.mountBone ? h * 0.67 : h * 0.55;
   const armZ = asset.mountBone ? 0.25 : 0.2;
+  // 모델은 +z를 바라보므로 로봇의 왼쪽은 +x다 (glTF 뼈대의 .L도 +x)
   const positions: Record<SlotId, Vec3> = {
-    armL: [-armX, armY, armZ],
-    armR: [armX, armY, armZ],
+    armL: [armX, armY, armZ],
+    armR: [-armX, armY, armZ],
     shoulder: [halfW * 0.5, h * 0.9, -0.2],
     shoulder2: [-halfW * 0.5, h * 0.9, -0.2],
     core: [0, h * 0.62, -inst.size.z / 2 - 0.1],
@@ -353,6 +356,14 @@ export function buildModelRobot(inst: ModelInstance, asset: ModelAsset): RobotMo
       inst.mixer?.update(dt);
       if (inst.mixer) applyTwist();
     },
+    setLegVisible(side, visible) {
+      // 하나의 스킨 메시라 메시를 숨길 수 없으므로 허벅지·발 뼈대를 0에 가깝게 줄여 다리를 접어 없앤다
+      // (애니메이션에 크기 트랙이 없어 덮어쓰이지 않는다. 불러올 때 뼈대 이름의 '.'은 빠진다: UpperLeg.L → UpperLegL)
+      const suffix = side === 'legL' ? 'L' : 'R';
+      for (const name of [`UpperLeg${suffix}`, `Foot${suffix}`]) {
+        inst.model.getObjectByName(name)?.scale.setScalar(visible ? 1 : 0.001);
+      }
+    },
   };
 }
 
@@ -373,8 +384,9 @@ function buildProceduralRobot(): RobotModel {
     group.add(leg);
     return leg;
   };
-  const legL = makeLeg(-0.42);
-  const legR = makeLeg(0.42);
+  // 로봇은 +z를 바라보므로 왼쪽이 +x
+  const legL = makeLeg(0.42);
+  const legR = makeLeg(-0.42);
 
   const upper = new THREE.Group();
   upper.position.y = 1.5;
@@ -388,8 +400,8 @@ function buildProceduralRobot(): RobotModel {
   upper.add(box(0.5, 0.55, 0.7, darkMat, 1.05, 0.7, 0));
 
   const { weaponMeshes, setLoadout } = makeMounts(upper, {
-    armL: [-1.1, 0.25, 0.15],
-    armR: [1.1, 0.25, 0.15],
+    armL: [1.1, 0.25, 0.15],
+    armR: [-1.1, 0.25, 0.15],
     shoulder: [0.75, 1.3, -0.25],
     shoulder2: [-0.75, 1.3, -0.25],
     core: [0, 0.6, -0.5],
@@ -414,6 +426,9 @@ function buildProceduralRobot(): RobotModel {
     setTorsoYaw(yaw) {
       // 기본 로봇은 상체 그룹(무기 포함)만 돌린다
       upper.rotation.y = yaw;
+    },
+    setLegVisible(side, visible) {
+      (side === 'legL' ? legL : legR).visible = visible;
     },
   };
 }
