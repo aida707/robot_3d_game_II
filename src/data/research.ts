@@ -13,7 +13,7 @@ export const RESEARCH: ResearchDef[] = [
   { id: 'napalm', branch: '화염', name: '네이팜', desc: '화상 피해 +75%, 화상 지속 +1초', cost: 4, requires: 'flame_tech' },
   { id: 'focus_lens', branch: '에너지', name: '집속 렌즈', desc: '에너지 무기 피해 +25%, 사거리 +2', cost: 2, requires: null },
   { id: 'shield_tech', branch: '에너지', name: '실드 공학', desc: '코어 모듈 「실드 발생기」 구매 가능', cost: 4, requires: 'focus_lens' },
-  { id: 'armor_plating', branch: '기체 공학', name: '강화 장갑', desc: '기체 체력 +100', cost: 2, requires: null },
+  { id: 'armor_plating', branch: '기체 공학', name: '강화 장갑', desc: '몸통 체력 +100', cost: 2, requires: null },
   { id: 'reactor', branch: '기체 공학', name: '고출력 원자로', desc: '전력 용량 +2', cost: 4, requires: 'armor_plating' },
   { id: 'nanobots', branch: '기체 공학', name: '나노 수리', desc: '코어 모듈 「수리 나노봇」 구매 가능', cost: 4, requires: 'armor_plating' },
   { id: 'hardpoint', branch: '기체 공학', name: '보조 하드포인트', desc: '두 번째 어깨 슬롯 해금', cost: 6, requires: 'reactor' },

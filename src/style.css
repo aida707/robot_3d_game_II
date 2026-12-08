@@ -778,6 +778,102 @@ p {
   font-size: 14px;
 }
 
+/* 부위별 내구도: 앞에서 본 로봇 */
+.hud-robot {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.robot-fig {
+  width: 92px;
+  height: 112px;
+  flex: none;
+}
+
+.robot-fig .part {
+  --pc: #5be37a;
+  transition: filter 0.1s;
+}
+
+.robot-fig .pf {
+  fill: var(--pc);
+  fill-opacity: 0.8;
+  stroke: #4fb3ff;
+  stroke-width: 2;
+  transition: fill 0.25s;
+}
+
+.robot-fig .x {
+  fill: none;
+  stroke: #f05454;
+  stroke-width: 3;
+  stroke-linecap: round;
+  display: none;
+}
+
+.robot-fig .broken .pf {
+  fill-opacity: 0.5;
+  stroke: #4f5868;
+  stroke-dasharray: 3 2;
+}
+
+.robot-fig .broken .x {
+  display: inline;
+}
+
+.robot-fig .detail {
+  fill: #1d4f8f;
+  stroke: #4fb3ff;
+  stroke-width: 1.5;
+  pointer-events: none;
+}
+
+.robot-fig .detail.ring,
+.robot-fig .detail.line {
+  fill: none;
+}
+
+.robot-fig text {
+  fill: #8fb8e8;
+  font-size: 8px;
+  font-weight: 700;
+  text-anchor: middle;
+}
+
+.part-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+  flex: 1;
+}
+
+.part-list li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.part-list li i {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  flex: none;
+}
+
+.part-list li b {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.part-list li.broken {
+  color: var(--bad);
+}
+
 .hud-info {
   flex: 1;
   display: flex;
@@ -990,6 +1086,16 @@ p {
 
   .hp-text {
     font-size: 12px;
+  }
+
+  .robot-fig {
+    width: 54px;
+    height: 66px;
+  }
+
+  .part-list {
+    font-size: 10px;
+    gap: 1px;
   }
 
   .hud-info {

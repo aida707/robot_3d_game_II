@@ -259,8 +259,14 @@ export interface Settings {
 }
 
 /** 강화·연구·모듈을 모두 반영한 로봇 전투 스탯 */
+/** 로봇 부위: 몸통(머리 포함)·왼팔·오른팔·왼다리·오른다리 */
+export type PartId = 'torso' | 'armL' | 'armR' | 'legL' | 'legR';
+
 export interface RobotStats {
+  /** 몸통 최대 체력 (몸통이 부서지면 패배) */
   maxHp: number;
+  /** 팔·다리 각각의 최대 체력 */
+  limbHp: number;
   powerCapacity: number;
   speed: number;
   shield: number;

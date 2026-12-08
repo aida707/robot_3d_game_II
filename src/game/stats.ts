@@ -84,6 +84,7 @@ export function resolveRobot(save: SaveData): RobotStats {
   const has = (r: string) => save.research.includes(r);
   const s: RobotStats = {
     maxHp: ROBOT.maxHp,
+    limbHp: ROBOT.limbHp,
     powerCapacity: ROBOT.powerCapacity,
     speed: ROBOT.speed,
     shield: 0,

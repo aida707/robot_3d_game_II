@@ -425,7 +425,7 @@ export function renderHangar(root: HTMLElement, stage: StageDef, save: SaveData,
       </label>`;
   }).join('');
 
-  const statParts = [`체력 ${robotStats.maxHp}`];
+  const statParts = [`몸통 ${robotStats.maxHp} · 팔·다리 각 ${robotStats.limbHp}`];
   if (robotStats.shield) statParts.push(`실드 ${robotStats.shield}`);
   if (robotStats.repair) statParts.push(`수리 ${robotStats.repair}/초`);
   statParts.push(`이동 속도 ${robotStats.speed}`, `회전 ${ROBOT.turnSpeed}°/초`);
@@ -508,6 +508,50 @@ export function renderHangar(root: HTMLElement, stage: StageDef, save: SaveData,
 
 // ─── 전투 HUD ───────────────────────────────────────────
 
+/** 부위 체력 비율에 따른 색: 괜찮음(초록) → 조금 위험(노랑) → 위험(주황) → 파괴 직전(빨강) */
+function partColor(ratio: number): string {
+  if (ratio <= 0) return '#3a3f4b';
+  if (ratio > 0.75) return '#5be37a';
+  if (ratio > 0.5) return '#f5c542';
+  if (ratio > 0.25) return '#ff8c3a';
+  return '#f05454';
+}
+
+/** 앞에서 본 로봇 (보는 사람 기준 왼쪽이 로봇의 오른팔·오른다리) */
+const ROBOT_FIGURE = `
+<svg class="robot-fig" viewBox="0 0 100 122" aria-label="부위별 내구도">
+  <g class="part" data-part="armR"><title>오른팔</title>
+    <rect class="pf" x="12" y="24" width="16" height="15" rx="4"/>
+    <rect class="pf" x="14" y="41" width="12" height="28" rx="3"/>
+    <path class="x" d="M14 38 L26 56 M26 38 L14 56"/>
+  </g>
+  <g class="part" data-part="armL"><title>왼팔</title>
+    <rect class="pf" x="72" y="24" width="16" height="15" rx="4"/>
+    <rect class="pf" x="74" y="41" width="12" height="28" rx="3"/>
+    <path class="x" d="M74 38 L86 56 M86 38 L74 56"/>
+  </g>
+  <g class="part" data-part="legR"><title>오른다리</title>
+    <rect class="pf" x="33" y="76" width="14" height="22" rx="3"/>
+    <rect class="pf" x="31" y="100" width="17" height="18" rx="3"/>
+    <path class="x" d="M33 88 L47 106 M47 88 L33 106"/>
+  </g>
+  <g class="part" data-part="legL"><title>왼다리</title>
+    <rect class="pf" x="53" y="76" width="14" height="22" rx="3"/>
+    <rect class="pf" x="52" y="100" width="17" height="18" rx="3"/>
+    <path class="x" d="M53 88 L67 106 M67 88 L53 106"/>
+  </g>
+  <g class="part" data-part="torso"><title>몸통 (머리 포함)</title>
+    <rect class="pf" x="38" y="3" width="24" height="18" rx="5"/>
+    <rect class="pf" x="30" y="23" width="40" height="45" rx="7"/>
+    <rect class="pf" x="39" y="69" width="22" height="6" rx="2"/>
+    <path class="x" d="M38 34 L62 58 M62 34 L38 58"/>
+  </g>
+  <rect class="detail" x="42" y="9" width="16" height="5" rx="2"/>
+  <circle class="detail ring" cx="50" cy="40" r="6"/>
+  <path class="detail line" d="M36 52 H64"/>
+  <text x="20" y="79">R</text><text x="80" y="79">L</text>
+</svg>`;
+
 export function renderHud(
   root: HTMLElement,
   stage: StageDef,
@@ -530,8 +574,8 @@ export function renderHud(
         <div class="panel hud-hp">
           <span class="eyebrow">기체 내구도</span>
           <div class="meter shield" hidden><i></i></div>
-          <div class="meter hp"><i></i></div>
-          <b class="hp-text"></b>
+          <b class="hp-text" hidden></b>
+          <div class="hud-robot">${ROBOT_FIGURE}<ul class="part-list"></ul></div>
           <span class="hud-status"></span>
         </div>
         <div class="panel hud-info">
@@ -569,7 +613,10 @@ export function renderHud(
     camBtn.textContent = cb.onToggleCamera() ? '🎥 가깝게' : '🎥 넓게';
   };
   on(node, '.camera', toggleCam);
-  const hpBar = node.querySelector<HTMLElement>('.meter.hp i')!;
+  const partEls = new Map<string, SVGGElement>();
+  node.querySelectorAll<SVGGElement>('.robot-fig .part').forEach((g) => partEls.set(g.dataset.part!, g));
+  const partList = node.querySelector<HTMLElement>('.part-list')!;
+  let lastParts = '';
   const shieldMeter = node.querySelector<HTMLElement>('.meter.shield')!;
   const shieldBar = shieldMeter.querySelector<HTMLElement>('i')!;
   const hpText = node.querySelector<HTMLElement>('.hp-text')!;
@@ -616,12 +663,24 @@ export function renderHud(
   return {
     setPaused,
     update(s, dt) {
-      const ratio = s.hp / s.maxHp;
-      hpBar.style.width = `${ratio * 100}%`;
-      hpBar.style.background = ratio > 0.5 ? 'var(--ok)' : ratio > 0.25 ? 'var(--warn)' : 'var(--bad)';
-      shieldMeter.hidden = s.maxShield <= 0;
-      if (s.maxShield > 0) shieldBar.style.width = `${(s.shield / s.maxShield) * 100}%`;
-      hpText.textContent = `${fmt(s.hp)} / ${s.maxHp}` + (s.maxShield > 0 ? ` · 실드 ${fmt(s.shield)}` : '');
+      // 부위별 내구도: 로봇 그림의 색과 옆의 숫자 목록
+      for (const pt of s.parts) {
+        const g = partEls.get(pt.id);
+        if (!g) continue;
+        const ratio = pt.hp / pt.max;
+        g.classList.toggle('broken', pt.hp <= 0);
+        g.style.setProperty('--pc', partColor(ratio));
+        g.style.filter = pt.flash > 0 ? `brightness(${1 + pt.flash * 0.9})` : '';
+      }
+      const parts = s.parts
+        .map((pt) => `<li class="${pt.hp <= 0 ? 'broken' : ''}"><i style="background:${partColor(pt.hp / pt.max)}"></i>${pt.label}<b>${pt.hp <= 0 ? '파괴' : fmt(pt.hp)}</b></li>`)
+        .join('');
+      if (parts !== lastParts) partList.innerHTML = lastParts = parts;
+      shieldMeter.hidden = hpText.hidden = s.maxShield <= 0;
+      if (s.maxShield > 0) {
+        shieldBar.style.width = `${(s.shield / s.maxShield) * 100}%`;
+        hpText.textContent = `실드 ${fmt(s.shield)} / ${s.maxShield}`;
+      }
       const status = s.status.join(' · ');
       if (status !== lastStatus) statusEl.textContent = lastStatus = status;
 

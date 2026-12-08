@@ -6,7 +6,7 @@ import { HealthBar } from '../engine/HealthBar';
 import { DamageNumbers, type NumberKind } from '../engine/DamageNumbers';
 import { ENEMY_MAP } from '../data/enemies';
 import { WEAPON_MAP } from '../data/weapons';
-import { ROBOT, SLOTS } from '../data/robot';
+import { LEG_SPEED, PARTS, ROBOT, SLOTS } from '../data/robot';
 import type { Sfx } from '../audio/sfx';
 import { applyDamage } from './damage';
 import { HIGH_GROUND, World } from './World';
@@ -18,7 +18,9 @@ import type {
   EnemyDef,
   MapPoint,
   MoveChip,
+  PartId,
   RobotStats,
+  SlotId,
   StageDef,
   TargetChip,
   TargetLayer,
@@ -174,6 +176,7 @@ interface Enemy {
 }
 
 interface WeaponState {
+  slot: SlotId;
   def: WeaponDef;
   mesh: THREE.Object3D;
   muzzle: THREE.Object3D;
@@ -247,9 +250,20 @@ export interface MapView {
   objective: { x: number; z: number } | null;
 }
 
+export interface PartState {
+  id: PartId;
+  label: string;
+  hp: number;
+  max: number;
+  /** 방금 맞았을 때 1에서 0으로 줄어드는 깜빡임 */
+  flash: number;
+}
+
 export interface HudState {
+  /** 몸통 체력 (0이면 패배) */
   hp: number;
   maxHp: number;
+  parts: PartState[];
   shield: number;
   maxShield: number;
   elapsed: number;
@@ -277,6 +291,8 @@ export class Battle {
   private enemies: Enemy[] = [];
   private projectiles: Projectile[] = [];
   private weapons: WeaponState[] = [];
+  /** 팔이 부서져 잃은 무기 (정리할 때만 쓴다) */
+  private lostWeapons: WeaponState[] = [];
   private spawnQueue: { time: number; enemyId: string; angle: number; from: MapPoint | null; spread: number; offset: number }[] = [];
   private spawnIndex = 0;
   private killed = 0;
@@ -294,7 +310,7 @@ export class Battle {
   private arcIndicator: THREE.Mesh | null = null;
   /** 상체만 조준 방향으로 돌리는 연출 (설정에서 켜고 끈다) */
   static torsoAim = true;
-  private hp: number;
+  private parts: Record<PartId, PartState>;
   private shield: number;
   private lastHitAt = -Infinity;
   private shieldBubble: THREE.Mesh | null = null;
@@ -372,7 +388,11 @@ export class Battle {
     this.numbers = arena.overlay ? new DamageNumbers(arena.overlay) : null;
     this.hpScale = stage.hpScale ?? 1;
     this.stats = setup.robot;
-    this.hp = setup.robot.maxHp;
+    this.parts = {} as Record<PartId, PartState>;
+    for (const part of PARTS) {
+      const max = part.id === 'torso' ? setup.robot.maxHp : setup.robot.limbHp;
+      this.parts[part.id] = { id: part.id, label: part.label, hp: max, max, flash: 0 };
+    }
     this.shield = setup.robot.shield;
     this.targetChip = setup.chips.target;
     this.moveChip = setup.chips.move;
@@ -404,6 +424,7 @@ export class Battle {
         arena.scene.add(beam);
       }
       this.weapons.push({
+        slot: slot.id,
         def,
         mesh,
         muzzle: mesh.userData.muzzle as THREE.Object3D,
@@ -787,6 +808,7 @@ export class Battle {
     return {
       hp: this.hp,
       maxHp: this.stats.maxHp,
+      parts: PARTS.map((part) => ({ ...this.parts[part.id] })),
       shield: this.shield,
       maxShield: this.stats.shield,
       elapsed: this.elapsed,
@@ -867,7 +889,7 @@ export class Battle {
     const scene = this.arena.scene;
     for (const e of this.enemies) if (e.alive) this.removeEnemy(e);
     for (const p of this.projectiles) scene.remove(p.mesh);
-    for (const w of this.weapons) {
+    for (const w of [...this.weapons, ...this.lostWeapons]) {
       if (w.beam) {
         scene.remove(w.beam);
         (w.beam.material as THREE.Material).dispose();
@@ -992,7 +1014,9 @@ export class Battle {
         for (const e of this.enemies) if (e.alive && e.def.structure) this.killEnemy(e);
       }
     }
-    const robotRatio = this.hp / this.stats.maxHp;
+    // 로봇 내구도: 모든 부위 체력의 합
+    const all = Object.values(this.parts);
+    const robotRatio = all.reduce((a, pt) => a + pt.hp, 0) / all.reduce((a, pt) => a + pt.max, 0);
     // 방어 작전은 아군 기지 체력으로 별점을 매긴다
     const ratio = this.baseMaxHp ? this.baseHp / this.baseMaxHp : robotRatio;
     const stars = victory ? (ratio >= 0.6 ? 3 : ratio >= 0.3 ? 2 : 1) : 0;
@@ -1218,9 +1242,7 @@ export class Battle {
 
     // 아군 기지: 근처에서 로봇 수리, 피해 깜빡임, 체력 막대
     if (this.world.base && this.baseGroup && this.baseBar) {
-      if (this.distXZ(p, this.world.base) <= BASE_REPAIR.range && this.hp < this.stats.maxHp) {
-        this.hp = Math.min(this.stats.maxHp, this.hp + BASE_REPAIR.rate * dt);
-      }
+      if (this.distXZ(p, this.world.base) <= BASE_REPAIR.range) this.repairParts((BASE_REPAIR.rate * dt) / this.stats.maxHp);
       this.baseFlash = Math.max(0, this.baseFlash - dt * 4);
       const b = this.world.base;
       this.baseBar.group.position.set(b.x, this.baseGroup.position.y + 7.4, b.z);
@@ -1312,15 +1334,14 @@ export class Battle {
       k.mesh.rotation.y += dt * 1.2;
       k.mesh.position.y = k.pos.y + 0.6 + Math.sin(this.elapsed * 2 + k.pos.x) * 0.15;
       if (this.finished || this.dash || this.distXZ(p, k.pos) > PICKUP_RANGE) continue;
-      if (k.kind === 'repair' && this.hp >= this.stats.maxHp - 1) continue; // 체력이 가득하면 남겨 둔다
+      if (k.kind === 'repair' && !this.robotDamaged()) continue; // 체력이 가득하면 남겨 둔다
       k.taken = true;
       k.mesh.visible = false;
       this.sfx.play('buy');
       this.effects.shockwave(new THREE.Vector3(k.pos.x, k.pos.y + 0.5, k.pos.z), 2, k.kind === 'repair' ? 0x3ddc84 : 0xffc23d);
       if (k.kind === 'repair') {
-        const heal = this.stats.maxHp * REPAIR_KIT;
-        this.hp = Math.min(this.stats.maxHp, this.hp + heal);
-        this.say(`수리 키트 · 내구도 +${Math.round(heal)}`, 'good');
+        this.repairParts(REPAIR_KIT);
+        this.say(`수리 키트 · 모든 부위 내구도 +${Math.round(REPAIR_KIT * 100)}%`, 'good');
       } else {
         this.salvage += this.cacheValue;
         this.say(`보급 상자 · +${this.cacheValue} CR`, 'good');
@@ -1332,7 +1353,8 @@ export class Battle {
 
   private updateRobot(dt: number): void {
     const s = this.stats;
-    if (s.repair > 0) this.hp = Math.min(s.maxHp, this.hp + s.repair * dt);
+    if (s.repair > 0) this.repairParts((s.repair * dt) / s.maxHp);
+    for (const pt of Object.values(this.parts)) pt.flash = Math.max(0, pt.flash - dt * 3);
     if (s.shield > 0 && this.elapsed - this.lastHitAt >= ROBOT_SHIELD_DELAY) {
       this.shield = Math.min(s.shield, this.shield + s.shieldRegen * dt);
     }
@@ -1347,7 +1369,7 @@ export class Battle {
     const p = g.position;
 
     // 제트팩: 돌진 중이면 비행만 하고, 아니면 돌진할 적을 찾는다
-    if (s.jet) {
+    if (s.jet && (this.dash || this.legSpeed > 0)) {
       if (!this.dash) {
         this.jetCooldown -= dt;
         const target = this.jetCooldown <= 0 ? this.pickDashTarget(p) : null;
@@ -1372,9 +1394,9 @@ export class Battle {
     let moving = false;
     let moveYaw: number | null = null;
     const amount = Math.min(1, move.length());
-    if (amount > 0.05) {
+    if (amount > 0.05 && this.legSpeed > 0) {
       move.normalize();
-      let speed = s.speed * amount;
+      let speed = s.speed * amount * this.legSpeed;
       if (this.moveChip === 'charge') speed *= MOVE_EFFECTS.chargeSpeed;
       if (this.moveChip === 'kite') {
         const near = this.nearestEnemy(p, true);
@@ -1405,7 +1427,7 @@ export class Battle {
     this.updateBodyFacing(moveYaw, dt);
 
     this.walkAmount += ((moving ? 1 : 0) - this.walkAmount) * Math.min(1, dt * 8);
-    if (moving) this.walkPhase += dt * 9 * (s.speed / 3.5);
+    if (moving) this.walkPhase += dt * 9 * ((s.speed * this.legSpeed) / 3.5);
     this.robot.animateWalk(this.walkPhase, this.walkAmount);
     g.updateMatrixWorld(true);
     this.robotMoving = moving;
@@ -1617,6 +1639,63 @@ export class Battle {
     return r;
   }
 
+  /** 몸통 체력 */
+  private get hp(): number {
+    return this.parts.torso.hp;
+  }
+
+  /** 다리 상태에 따른 이동 속도 배율 */
+  private get legSpeed(): number {
+    const broken = (this.parts.legL.hp <= 0 ? 1 : 0) + (this.parts.legR.hp <= 0 ? 1 : 0);
+    return LEG_SPEED[broken];
+  }
+
+  /** 부서지지 않은 부위 중 하나라도 체력이 깎였는지 */
+  private robotDamaged(): boolean {
+    return Object.values(this.parts).some((pt) => pt.hp > 0 && pt.hp < pt.max - 0.5);
+  }
+
+  /** 부서지지 않은 모든 부위를 각자 최대 체력의 fraction만큼 고친다. 부서진 부위는 되살리지 않는다 */
+  private repairParts(fraction: number): void {
+    for (const pt of Object.values(this.parts)) {
+      if (pt.hp > 0) pt.hp = Math.min(pt.max, pt.hp + pt.max * fraction);
+    }
+  }
+
+  private pickHitPart(): PartState {
+    const alive = PARTS.filter((part) => this.parts[part.id].hp > 0);
+    let r = Math.random() * alive.reduce((a, part) => a + part.hitWeight, 0);
+    for (const part of alive) {
+      r -= part.hitWeight;
+      if (r <= 0) return this.parts[part.id];
+    }
+    return this.parts.torso;
+  }
+
+  /** 팔·다리 파괴: 팔이면 그 팔의 무기를 잃고, 다리면 이동 속도가 줄어든다 */
+  private breakPart(pt: PartState): void {
+    pt.hp = 0;
+    const g = this.robot.group;
+    const side = pt.id === 'armL' || pt.id === 'legL' ? 1 : -1;
+    const local = new THREE.Vector3(side * 1.1, pt.id.startsWith('arm') ? 2.4 : 0.9, 0);
+    this.effects.explosion(g.localToWorld(local), 1.6, 0xffaa44);
+    this.sfx.play('explosion');
+    this.arena.addShake(0.25);
+    if (pt.id === 'armL' || pt.id === 'armR') {
+      const lost = this.weapons.filter((w) => w.slot === pt.id);
+      for (const w of lost) {
+        w.mesh.visible = false;
+        if (w.beam) w.beam.visible = false;
+      }
+      this.weapons = this.weapons.filter((w) => w.slot !== pt.id);
+      this.lostWeapons.push(...lost);
+      if (this.arcIndicator && !this.weapons.some((w) => !w.def.omni)) this.arcIndicator.visible = false;
+      this.say(`${pt.label} 파괴!${lost.length ? ` ${lost.map((w) => w.def.name).join(', ')} 상실` : ''}`, 'warn');
+    } else {
+      this.say(this.legSpeed > 0 ? `${pt.label} 파괴! 이동 속도 -50%` : `${pt.label} 파괴! 양다리를 잃어 이동 불가`, 'warn');
+    }
+  }
+
   private damageRobot(amount: number): void {
     if (this.finished) return;
     if (this.moveChip === 'hold' && !this.robotMoving) amount *= MOVE_EFFECTS.holdDamageTaken;
@@ -1632,13 +1711,26 @@ export class Battle {
       this.sfx.play('shieldHit');
       if (amount <= 0) return;
     }
-    this.hp -= amount;
+    // 맞은 부위: 부서지지 않은 부위 중 가중치로 고른다. 팔·다리가 견디지 못한 나머지 피해는 몸통이 받는다
+    const hit = this.pickHitPart();
+    let rest = amount;
+    if (hit.id !== 'torso') {
+      const dealt = Math.min(hit.hp, rest);
+      hit.hp -= dealt;
+      hit.flash = 1;
+      rest -= dealt;
+      if (hit.hp <= 0) this.breakPart(hit);
+    }
+    if (rest > 0) {
+      this.parts.torso.hp -= rest;
+      this.parts.torso.flash = 1;
+    }
     this.robotAcc.hp += amount;
     this.robotFlash = 1;
     this.sfx.play('robotHit');
     this.arena.addShake(Math.min(0.3, amount * 0.012));
-    if (this.hp <= 0) {
-      this.hp = 0;
+    if (this.parts.torso.hp <= 0) {
+      this.parts.torso.hp = 0;
       this.robotDead = true;
       const pos = this.robot.group.position;
       this.effects.explosion(new THREE.Vector3(pos.x, pos.y + ROBOT_CHEST_Y, pos.z), 3.5, 0xffaa44);
