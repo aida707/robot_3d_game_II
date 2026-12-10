@@ -78,6 +78,11 @@ const RADAR_INTERVAL = 12;
 const RADAR_SHOW = 4;
 
 const ROBOT_CHEST_Y = 2.1;
+
+/** 부서진 부위가 지직거리는 간격: 1·2·3초 중 무작위 */
+function crackleInterval(): number {
+  return 1 + Math.floor(Math.random() * 3);
+}
 /** 제트팩은 주변 이 거리 안에 다른 적이 JET_MAX_CROWD기보다 많이 있는 적에게는 뛰어들지 않는다 */
 const JET_CROWD_RADIUS = 4;
 const JET_MAX_CROWD = 2;
@@ -291,6 +296,8 @@ export class Battle {
   private enemies: Enemy[] = [];
   private projectiles: Projectile[] = [];
   private weapons: WeaponState[] = [];
+  /** 부서진 팔·다리의 지직거림: 다음 지직거림까지 남은 시간과 바로 이어지는 짧은 메아리 */
+  private crackles: { part: 'armL' | 'armR' | 'legL' | 'legR'; next: number; echo: number }[] = [];
   /** 팔이 부서져 잃은 무기 (정리할 때만 쓴다) */
   private lostWeapons: WeaponState[] = [];
   private spawnQueue: { time: number; enemyId: string; angle: number; from: MapPoint | null; spread: number; offset: number }[] = [];
@@ -957,6 +964,7 @@ export class Battle {
     }
     this.updateEnemies(dt);
     this.updateProjectiles(dt);
+    this.updateCrackles(dt);
     this.effects.update(dt);
     this.updateBars();
     this.updatePickups(dt);
@@ -1645,6 +1653,31 @@ export class Battle {
     return r;
   }
 
+  /** 부서진 팔·다리가 1·2·3초 중 무작위 간격으로 이음매에서 살짝 지직거리며 불씨를 튀긴다 */
+  private updateCrackles(dt: number): void {
+    if (!this.crackles.length || !this.robot.group.visible) return;
+    const at = new THREE.Vector3();
+    for (const c of this.crackles) {
+      c.next -= dt;
+      const now = c.next <= 0;
+      if (c.echo > 0) c.echo -= dt;
+      const echo = c.echo < 0;
+      if (!now && !echo) continue;
+      this.robot.jointPosition(c.part, at);
+      if (now) {
+        c.next = crackleInterval();
+        c.echo = 0.12; // 바로 뒤에 한 번 더 튀어 지직거리는 느낌을 낸다
+        this.effects.flash(at, 0xbfe6ff, 0.28);
+        this.effects.sparks(at, 0x9fd8ff, 4);
+        this.effects.sparks(at, 0xffaa33, 3);
+        this.sfx.play('crackle');
+      } else {
+        c.echo = 0;
+        this.effects.sparks(at, 0xffc266, 2);
+      }
+    }
+  }
+
   /** 몸통 체력 */
   private get hp(): number {
     return this.parts.torso.hp;
@@ -1681,12 +1714,15 @@ export class Battle {
   /** 팔·다리 파괴: 팔이면 그 팔의 무기를 잃고, 다리면 이동 속도가 줄어든다 */
   private breakPart(pt: PartState): void {
     pt.hp = 0;
-    const g = this.robot.group;
-    const side = pt.id === 'armL' || pt.id === 'legL' ? 1 : -1;
-    const local = new THREE.Vector3(side * 1.1, pt.id.startsWith('arm') ? 2.4 : 0.9, 0);
-    this.effects.explosion(g.localToWorld(local), 1.6, 0xffaa44);
+    const limb = pt.id as 'armL' | 'armR' | 'legL' | 'legR';
+    // 팔·다리 파괴는 작은 폭발 (몸통 파괴는 damageRobot의 큰 폭발)
+    this.robot.group.updateMatrixWorld(true);
+    const joint = this.robot.jointPosition(limb, new THREE.Vector3());
+    this.effects.explosion(joint, 0.9, 0xffaa44);
+    this.effects.smoke(joint);
     this.sfx.play('explosion');
-    this.arena.addShake(0.25);
+    this.arena.addShake(0.15);
+    this.crackles.push({ part: limb, next: crackleInterval(), echo: 0 });
     if (pt.id === 'armL' || pt.id === 'armR') {
       const lost = this.weapons.filter((w) => w.slot === pt.id);
       for (const w of lost) {
@@ -1739,10 +1775,14 @@ export class Battle {
     if (this.parts.torso.hp <= 0) {
       this.parts.torso.hp = 0;
       this.robotDead = true;
+      // 몸통 파괴는 큰 폭발: 화염구 두 겹과 충격파
       const pos = this.robot.group.position;
-      this.effects.explosion(new THREE.Vector3(pos.x, pos.y + ROBOT_CHEST_Y, pos.z), 3.5, 0xffaa44);
+      const chest = new THREE.Vector3(pos.x, pos.y + ROBOT_CHEST_Y, pos.z);
+      this.effects.explosion(chest, 4.5, 0xffaa44);
+      this.effects.explosion(chest.clone().setY(pos.y + 1), 3, 0xff6622);
+      this.effects.shockwave(new THREE.Vector3(pos.x, pos.y + 0.3, pos.z), 7, 0xffaa44);
       this.sfx.play('bigExplosion');
-      this.arena.addShake(1.2);
+      this.arena.addShake(1.5);
       if (!this.robot.playSpecial('death')) this.robot.group.visible = false;
       this.finish(false, '기체 파괴');
     }

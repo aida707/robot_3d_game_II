@@ -15,6 +15,7 @@ export type SoundName =
   | 'shieldHit'
   | 'enemyShot'
   | 'robotHit'
+  | 'crackle'
   | 'click'
   | 'buy'
   | 'win'
@@ -30,6 +31,7 @@ const THROTTLE: Partial<Record<SoundName, number>> = {
   explosion: 40,
   enemyShot: 40,
   robotHit: 60,
+  crackle: 80,
 };
 
 export class Sfx {
@@ -198,6 +200,11 @@ export class Sfx {
       case 'robotHit':
         this.tone('sine', 140, 50, 0.15, 0.3);
         this.noiseBurst(0.08, 0.12, 'lowpass', 800, 300);
+        break;
+      case 'crackle':
+        // 부서진 부위의 전기 지직거림: 짧은 고음 잡음 몇 번 + 낮은 웅웅거림 (작게)
+        [0, 0.05, 0.11].forEach((d) => this.noiseBurst(0.025, 0.05, 'highpass', 4500, 3000, d));
+        this.tone('square', 110, 95, 0.12, 0.015);
         break;
       case 'click':
         this.tone('sine', 800, 780, 0.05, 0.08);

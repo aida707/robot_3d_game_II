@@ -224,6 +224,8 @@ export interface RobotModel {
   setTorsoYaw(yaw: number): void;
   /** 다리를 보이거나 감춘다 (부서진 다리). 다음 전투를 위해 true로 되돌릴 수 있다 */
   setLegVisible(side: 'legL' | 'legR', visible: boolean): void;
+  /** 부위가 몸통에 이어지는 곳(어깨·엉덩이)의 월드 위치. 부서진 부위의 불꽃 위치로 쓴다 */
+  jointPosition(part: 'armL' | 'armR' | 'legL' | 'legR', out: THREE.Vector3): THREE.Vector3;
 }
 
 const SPECIAL_CLIPS = { victory: /dance|victory|cheer|yes/i, death: /death|die/i };
@@ -285,6 +287,10 @@ export function buildModelRobot(inst: ModelInstance, asset: ModelAsset): RobotMo
     ...asset.mounts,
   };
   const { weaponMeshes, setLoadout, mounts } = makeMounts(group, positions);
+  const hips = {
+    legL: inst.model.getObjectByName('UpperLegL') ?? null,
+    legR: inst.model.getObjectByName('UpperLegR') ?? null,
+  };
 
   // 뼈대가 지정되면 장착 지점을 그 뼈대로 옮겨, 걷거나 몸을 돌릴 때 무기가 함께 움직이게 한다.
   // attach()는 월드 변환을 유지하므로 뼈대의 축척(자동 크기 맞춤)이 무기 크기에 영향을 주지 않는다.
@@ -356,6 +362,12 @@ export function buildModelRobot(inst: ModelInstance, asset: ModelAsset): RobotMo
       inst.mixer?.update(dt);
       if (inst.mixer) applyTwist();
     },
+    jointPosition(part, out) {
+      if (part === 'armL' || part === 'armR') return mounts[part].getWorldPosition(out);
+      const hip = hips[part];
+      if (hip) return hip.getWorldPosition(out);
+      return out.set(part === 'legL' ? halfW * 0.4 : -halfW * 0.4, h * 0.35, 0).applyMatrix4(group.matrixWorld);
+    },
     setLegVisible(side, visible) {
       // 하나의 스킨 메시라 메시를 숨길 수 없으므로 허벅지·발 뼈대를 0에 가깝게 줄여 다리를 접어 없앤다
       // (애니메이션에 크기 트랙이 없어 덮어쓰이지 않는다. 불러올 때 뼈대 이름의 '.'은 빠진다: UpperLeg.L → UpperLegL)
@@ -399,7 +411,7 @@ function buildProceduralRobot(): RobotModel {
   upper.add(box(0.5, 0.55, 0.7, darkMat, -1.05, 0.7, 0));
   upper.add(box(0.5, 0.55, 0.7, darkMat, 1.05, 0.7, 0));
 
-  const { weaponMeshes, setLoadout } = makeMounts(upper, {
+  const { weaponMeshes, setLoadout, mounts } = makeMounts(upper, {
     armL: [1.1, 0.25, 0.15],
     armR: [-1.1, 0.25, 0.15],
     shoulder: [0.75, 1.3, -0.25],
@@ -429,6 +441,10 @@ function buildProceduralRobot(): RobotModel {
     },
     setLegVisible(side, visible) {
       (side === 'legL' ? legL : legR).visible = visible;
+    },
+    jointPosition(part, out) {
+      if (part === 'armL' || part === 'armR') return mounts[part].getWorldPosition(out);
+      return (part === 'legL' ? legL : legR).getWorldPosition(out);
     },
   };
 }
