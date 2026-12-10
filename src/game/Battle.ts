@@ -891,6 +891,10 @@ export class Battle {
     const scene = this.arena.scene;
     for (const e of this.enemies) if (e.alive) this.removeEnemy(e);
     for (const p of this.projectiles) scene.remove(p.mesh);
+    // 로봇 모델은 격납고·다음 전투에서 다시 쓰므로 부서진 부위를 되돌려 놓는다
+    for (const w of this.lostWeapons) w.mesh.visible = true;
+    this.robot.setLegVisible('legL', true);
+    this.robot.setLegVisible('legR', true);
     for (const w of [...this.weapons, ...this.lostWeapons]) {
       if (w.beam) {
         scene.remove(w.beam);
