@@ -1,4 +1,4 @@
-// 게임 아이콘 생성기: 외부 도구 없이 로봇 머리 아이콘을 그려 PNG와 ICO로 저장한다.
+// 게임 아이콘 생성기: 외부 도구 없이 로봇 머리 아이콘(+ 2편 표시 II 배지)을 그려 PNG와 ICO로 저장한다.
 // 사용법: node scripts/make-icon.mjs
 //   → public/favicon.png (브라우저 탭 아이콘)
 //   → launcher/mech-tactics.ico (바탕화면 바로가기 아이콘, 16~256px 포함)
@@ -20,6 +20,16 @@ const inCircle = (x, y, cx, cy, r) => (x - cx) ** 2 + (y - cy) ** 2 <= r * r;
 
 /** 설계 좌표 한 점의 색 [r,g,b,a] (위에 그린 것이 우선) */
 function shade(x, y) {
+  // 2편 표시: 오른쪽 아래 주황 원 배지에 로마숫자 II (가로 획 위아래 + 세로 획 둘)
+  const bd = Math.hypot(x - 194, y - 194);
+  if (bd <= 52) {
+    if (bd > 46) return [...hex(0x0e1622), 255]; // 배지 테두리 (머리·링과 떼어 보이게)
+    const serif = x >= 168 && x <= 220 && ((y >= 166 && y <= 177) || (y >= 211 && y <= 222));
+    const pillar = y >= 166 && y <= 222 && ((x >= 176 && x <= 189) || (x >= 199 && x <= 212));
+    if (serif || pillar) return [...hex(0x14202e), 255];
+    const t = (y - 142) / 104;
+    return [255, 168 - 50 * t, 72 - 30 * t, 255]; // 위가 밝은 주황
+  }
   // 로봇 머리
   if (inCircle(x, y, 128, 40, 13)) return [...hex(0xff8a3d), 255]; // 안테나 끝
   if (x >= 123 && x <= 133 && y >= 44 && y <= 74) return [...hex(0x2a3038), 255]; // 안테나 대
