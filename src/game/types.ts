@@ -63,6 +63,10 @@ export interface EnemyDef {
   explode?: { damage: number; radius: number };
   /** 일정 간격으로 부하를 불러낸다 */
   summon?: { enemy: string; count: number; interval: number };
+  /** 원거리 탄의 성격 (기본 aimed). 수치는 enemies.ts의 ENEMY_SHOTS */
+  shot?: ShotType;
+  /** shell 탄의 폭발 반경 */
+  shotRadius?: number;
   boss?: boolean;
   hp: number;
   armor: number;
@@ -258,6 +262,13 @@ export interface Settings {
 }
 
 /** 강화·연구·모듈을 모두 반영한 로봇 전투 스탯 */
+/**
+ * 적 탄의 성격.
+ * aimed: 쏘는 순간의 위치로 곧게 / lead: 이동을 예측한 위치로 곧게 /
+ * shell: 예측 위치에 포물선으로 떨어져 폭발 / homing: 천천히 방향을 트는 유도탄
+ */
+export type ShotType = 'aimed' | 'lead' | 'shell' | 'homing';
+
 /** 로봇 부위: 몸통(머리 포함)·왼팔·오른팔·왼다리·오른다리 */
 export type PartId = 'torso' | 'armL' | 'armR' | 'legL' | 'legR';
 

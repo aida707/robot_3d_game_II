@@ -118,6 +118,20 @@ function statList(rows: [string, string | number][]): string {
   return `<dl class="stats">${rows.map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join('')}</dl>`;
 }
 
+/** 적 탄 성격 설명 (피하는 요령 포함) */
+function shotLabel(def: EnemyDef): string {
+  switch (def.shot ?? 'aimed') {
+    case 'lead':
+      return '예측탄 (가는 곳을 노림 · 방향을 틀어 피함)';
+    case 'shell':
+      return `포탄 (반경 ${def.shotRadius ?? 2} 폭발 · 붉은 원 밖으로)`;
+    case 'homing':
+      return '유도탄 (느리게 따라옴 · 급하게 꺾어 피함)';
+    default:
+      return '조준탄 (지금 위치를 노림 · 움직여 피함)';
+  }
+}
+
 function enemyCard(def: EnemyDef, count: number): string {
   const rows: [string, string | number][] = [
     ['체력', def.hp],
@@ -135,6 +149,7 @@ function enemyCard(def: EnemyDef, count: number): string {
         ? `${def.attackDamage} / ${def.attackCooldown}초 · 사거리 ${def.attackRange}`
         : `근접 ${def.attackDamage} / ${def.attackCooldown}초`,
   ]);
+  if (def.ranged && def.attackDamage > 0) rows.push(['탄', shotLabel(def)]);
   if (def.summon) rows.push(['소환', `${def.summon.interval}초마다 ${ENEMY_MAP[def.summon.enemy].name} ${def.summon.count}기`]);
   return `
     <article class="card" style="--accent:${hex(def.color)}">

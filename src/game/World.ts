@@ -16,6 +16,8 @@ export interface Obstacle {
   z: number;
   r: number;
   kind: 'tree' | 'rock';
+  /** 높이 (적 탄을 막는 판정) */
+  h?: number;
 }
 
 export interface Bush {
@@ -191,7 +193,7 @@ export class World {
       const s = 0.8 + rand() * 0.6;
       const r = 0.55 * s;
       if (!clear(x, z, 1) || !farFromObstacles(x, z, r + 0.6)) continue;
-      this.addObstacle({ x, z, r, kind: 'tree' });
+      this.addObstacle({ x, z, r, kind: 'tree', h: 5 * s });
       treeData.push({ x, z, s, pine: rand() < pal.pine });
       i++;
     }
@@ -206,7 +208,7 @@ export class World {
       const sy = (0.5 + rand() * 0.6) * Math.min(sx, 2.4);
       const r = (sx + sz) * 0.45;
       if (!clear(x, z, 2) || !farFromObstacles(x, z, r)) continue;
-      this.addObstacle({ x, z, r, kind: 'rock' });
+      this.addObstacle({ x, z, r, kind: 'rock', h: sy * 1.1 });
       rockData.push({ x, z, sx, sy, sz, rot: rand() * Math.PI * 2 });
       i++;
     }

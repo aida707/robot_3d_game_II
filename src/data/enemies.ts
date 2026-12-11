@@ -1,4 +1,23 @@
-import type { EnemyDef } from '../game/types';
+import type { EnemyDef, ShotType } from '../game/types';
+
+/**
+ * 적 탄 성격별 수치. 탄은 더 이상 로봇을 끝까지 따라가지 않으므로 움직이면 피할 수 있다.
+ * - speed: 탄 속도 (로봇 이동 속도 5.5)
+ * - accuracy: 예측 정확도 [최소, 최대]. 탄마다 이 사이에서 무작위로 고른다
+ *   (0이면 지금 위치, 1이면 로봇이 지금 속도 그대로 갈 때 정확히 맞는 곳). 섞여 있어서 한 가지 회피법으로는 다 못 피한다
+ * - center: 로봇이 최근 1초쯤 머문 곳의 중심을 노리는 확률. 좌우로 왔다 갔다 하면 그 중심을 계속 지나가므로 맞는다
+ * - turn: 유도탄이 1초에 방향을 트는 정도 (클수록 잘 따라옴), life: 유도탄 수명(초)
+ * - arc: 포탄의 최고 높이 (거리 비례분 포함)
+ */
+export const ENEMY_SHOTS: Record<
+  ShotType,
+  { speed: number; accuracy?: [number, number]; center?: number; turn?: number; life?: number; arc?: number }
+> = {
+  aimed: { speed: 20, center: 0.4 },
+  lead: { speed: 20, accuracy: [0.3, 1.1], center: 0.35 },
+  shell: { speed: 14, accuracy: [0.2, 1], center: 0.4, arc: 0.25 },
+  homing: { speed: 8.5, turn: 1.6, life: 4.5 },
+};
 
 export const ENEMIES: EnemyDef[] = [
   {
@@ -21,6 +40,8 @@ export const ENEMIES: EnemyDef[] = [
   },
   {
     id: 'tank',
+    shot: 'shell',
+    shotRadius: 2.5,
     name: '중장갑 탱크',
     desc: '두꺼운 장갑(12)이 약한 탄을 튕겨낸다. 느리지만 먼 거리에서 강한 포격을 한다.',
     model: 'tank',
@@ -39,6 +60,7 @@ export const ENEMIES: EnemyDef[] = [
   },
   {
     id: 'shielder',
+    shot: 'aimed',
     name: '실드 유닛',
     desc: '계속 재생되는 에너지 실드를 두른다. 실탄·폭발은 실드에 절반 피해만 준다.',
     model: 'shielder',
@@ -57,6 +79,7 @@ export const ENEMIES: EnemyDef[] = [
   },
   {
     id: 'flyer',
+    shot: 'aimed',
     name: '비행 전투기',
     desc: '높이 떠서 날아다니는 공중 유닛. 레일건·박격포·화염방사기 같은 지상 전용 무기로는 맞힐 수 없다.',
     model: 'flyer',
@@ -95,6 +118,7 @@ export const ENEMIES: EnemyDef[] = [
   },
   {
     id: 'regen',
+    shot: 'lead',
     name: '수리 로버',
     desc: '나노 수리 장치로 초당 체력 45를 회복한다. 약한 공격은 회복 속도를 따라가지 못한다. 화상을 입으면 회복이 멈춘다.',
     model: 'regen',
@@ -114,6 +138,7 @@ export const ENEMIES: EnemyDef[] = [
   },
   {
     id: 'boss',
+    shot: 'homing',
     name: '디스크 워커',
     desc: '원반형 동체를 여러 개의 다리로 받친 거대 보행 병기. 두꺼운 장갑과 에너지 실드를 두르고, 12초마다 동체에서 드론 4기를 내보낸다. 여러 상성을 함께 챙겨야 한다.',
     model: 'boss',
@@ -134,6 +159,8 @@ export const ENEMIES: EnemyDef[] = [
   },
   {
     id: 'juggernaut',
+    shot: 'shell',
+    shotRadius: 3.2,
     name: '초중전차',
     desc: '장갑 20의 거대 전차. 관통률이 낮은 무기는 거의 통하지 않는다. 느리지만 한 방이 매우 아프다.',
     model: 'juggernaut',
@@ -152,6 +179,7 @@ export const ENEMIES: EnemyDef[] = [
   },
   {
     id: 'boss2',
+    shot: 'homing',
     name: '디스크 워커 Mk.II',
     desc: '개량된 디스크 워커. 장갑과 실드가 더 두껍고, 14초마다 비행 전투기 3기를 발진시킨다.',
     model: 'boss',
@@ -175,6 +203,7 @@ export const ENEMIES: EnemyDef[] = [
   // ─── 구조물 (MECH TACTICS 2) ─────────────────────────────
   {
     id: 'turret',
+    shot: 'lead',
     name: '방어 포탑',
     desc: '적 기지를 지키는 고정 포탑. 움직이지 않지만 장갑이 두껍고, 다가오는 로봇을 먼 거리에서 포격한다.',
     model: 'turret',
