@@ -1,4 +1,4 @@
-import type { ChipOption, MoveChip, ResearchDef, TargetChip } from '../game/types';
+import type { ChipOption, ResearchDef, TargetChip } from '../game/types';
 
 // 효과는 src/game/stats.ts(무기·기체 스탯)와 모듈/칩의 research 필드에서 id로 참조한다.
 export const RESEARCH: ResearchDef[] = [
@@ -24,7 +24,8 @@ export const RESEARCH: ResearchDef[] = [
   { id: 'emp_amplifier', branch: '에너지', name: '펄스 증폭기', desc: 'EMP 반경 +30%, 기절 +0.5초', cost: 6, requires: 'emp_tech' },
   { id: 'reactor3', branch: '기체 공학', name: '초전도 원자로', desc: '전력 용량 +3', cost: 6, requires: 'reactor2' },
   { id: 'target_ai', branch: '전술', name: '표적 분석', desc: '타겟 우선순위 칩 해금 (강한 적 / 약한 적 / 실드 우선)', cost: 2, requires: null },
-  { id: 'move_ai', branch: '전술', name: '기동 알고리즘', desc: '이동 성향 칩 해금 (돌격 / 고수)', cost: 2, requires: null },
+  // id는 예전 저장 데이터와 맞추려고 'move_ai'(옛 기동 알고리즘) 그대로 둔다
+  { id: 'move_ai', branch: '기체 공학', name: '제트 추진', desc: '코어 모듈 「돌격 제트팩」 구매 가능', cost: 2, requires: null },
 ];
 
 export const RESEARCH_MAP: Record<string, ResearchDef> = Object.fromEntries(RESEARCH.map((r) => [r.id, r]));
@@ -36,10 +37,3 @@ export const TARGET_CHIPS: ChipOption<TargetChip>[] = [
   { id: 'shielded', name: '실드 우선', desc: '실드가 남은 적을 먼저 조준', research: 'target_ai' },
 ];
 
-// 이동은 플레이어가 WASD로 직접 하고, 이동 칩은 그 움직임에 따른 특수 능력만 준다.
-// 수치는 src/game/Battle.ts의 MOVE_EFFECTS와 맞춘다
-export const MOVE_CHIPS: ChipOption<MoveChip>[] = [
-  { id: 'kite', name: '카이팅', desc: '가장 가까운 적에게서 멀어지는 방향으로 움직이는 동안 이동 속도 +25%', research: null },
-  { id: 'charge', name: '돌격', desc: '이동 속도 +30%, 거리 8 이내 적에게 피해 +20%', research: 'move_ai' },
-  { id: 'hold', name: '고수', desc: '멈춰 있는 동안 받는 피해 -25%, 사거리 +15%', research: 'move_ai' },
-];

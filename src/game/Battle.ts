@@ -17,7 +17,6 @@ import type {
   DamageType,
   EnemyDef,
   MapPoint,
-  MoveChip,
   PartId,
   RobotStats,
   SlotId,
@@ -31,18 +30,6 @@ import type {
 const ROBOT_SHIELD_DELAY = 2;
 
 /** 이동 칩 특수 능력 (src/data/research.ts의 칩 설명과 맞춘다) */
-const MOVE_EFFECTS = {
-  /** 카이팅: 가장 가까운 적에게서 멀어지는 동안 이동 속도 배율 */
-  kiteRetreatSpeed: 1.25,
-  /** 돌격: 이동 속도 배율, 근거리 피해 배율과 그 거리 */
-  chargeSpeed: 1.3,
-  chargeDamage: 1.2,
-  chargeRange: 8,
-  /** 고수: 멈춰 있는 동안 받는 피해 배율과 사거리 배율 */
-  holdDamageTaken: 0.75,
-  holdRange: 1.15,
-};
-
 /** 지형 효과 */
 const TERRAIN = {
   /** 고지대: 사거리 배율과 시야 보너스 */
@@ -306,9 +293,6 @@ export class Battle {
   private elapsed = 0;
   private stats: RobotStats;
   private targetChip: TargetChip;
-  private moveChip: MoveChip;
-  /** 이번 스텝에 로봇이 움직였는지 (칩 능력 판정용) */
-  private robotMoving = false;
   /** 조준 방향(게임 규칙): 전방 무기는 이 방향 ±fireArc/2 안의 적만 쏜다 */
   private aimYaw = 0;
   /** 다리 방향(연출): 이동 방향을 향한다 */
@@ -402,7 +386,6 @@ export class Battle {
     }
     this.shield = setup.robot.shield;
     this.targetChip = setup.chips.target;
-    this.moveChip = setup.chips.move;
     this.cacheValue = Math.max(50, Math.round((stage.reward * 0.08) / 10) * 10);
 
     // 출발: 지도 남쪽에서 북쪽(-z)을 바라본다
@@ -1411,14 +1394,6 @@ export class Battle {
     if (amount > 0.05 && this.legSpeed > 0) {
       move.normalize();
       let speed = s.speed * amount * this.legSpeed;
-      if (this.moveChip === 'charge') speed *= MOVE_EFFECTS.chargeSpeed;
-      if (this.moveChip === 'kite') {
-        const near = this.nearestEnemy(p, true);
-        if (near) {
-          const away = new THREE.Vector3(p.x - near.pos.x, 0, p.z - near.pos.z).normalize();
-          if (away.dot(move) > 0.3) speed *= MOVE_EFFECTS.kiteRetreatSpeed;
-        }
-      }
       const before = p.clone();
       p.addScaledVector(move, speed * dt);
       this.world.collide(p, ROBOT.radius);
@@ -1444,7 +1419,6 @@ export class Battle {
     if (moving) this.walkPhase += dt * 9 * ((s.speed * this.legSpeed) / 3.5);
     this.robot.animateWalk(this.walkPhase, this.walkAmount);
     g.updateMatrixWorld(true);
-    this.robotMoving = moving;
   }
 
   /** 구조물(포탑·사령부)은 밀리지 않으므로 로봇을 밀어낸다 */
@@ -1535,7 +1509,6 @@ export class Battle {
     this.walkAmount += (0 - this.walkAmount) * Math.min(1, dt * 8);
     this.robot.animateWalk(this.walkPhase, this.walkAmount);
     g.updateMatrixWorld(true);
-    this.robotMoving = true;
 
     if (d.t < 0.92) {
       const tilt = 0.6;
@@ -1645,10 +1618,9 @@ export class Battle {
     return 1;
   }
 
-  /** 고수는 멈춰 있는 동안, 고지대에서는 늘 사거리가 늘어난다 */
+  /** 고지대에서는 사거리가 늘어난다 */
   private rangeOf(w: WeaponDef): number {
     let r = w.range;
-    if (this.moveChip === 'hold' && !this.robotMoving) r *= MOVE_EFFECTS.holdRange;
     if (this.highGround) r *= TERRAIN.highRange;
     return r;
   }
@@ -1741,7 +1713,6 @@ export class Battle {
 
   private damageRobot(amount: number): void {
     if (this.finished) return;
-    if (this.moveChip === 'hold' && !this.robotMoving) amount *= MOVE_EFFECTS.holdDamageTaken;
     this.lastHitAt = this.elapsed;
     if (this.robotAcc.timer <= 0) this.robotAcc.timer = NUMBER_WINDOW;
     this.robotAcc.raw += amount;
@@ -2087,9 +2058,6 @@ export class Battle {
 
   private damageEnemy(e: Enemy, amount: number, type: DamageType, pierce: number, fromAlly = false): void {
     if (!e.alive) return;
-    if (!fromAlly && this.moveChip === 'charge' && this.distanceTo(this.robot.group.position, e) <= MOVE_EFFECTS.chargeRange) {
-      amount *= MOVE_EFFECTS.chargeDamage;
-    }
     const hadShield = e.shield > 0;
     const dealt = applyDamage(e, e.def.armor, amount, type, pierce);
     e.acc.shield += dealt.shield;

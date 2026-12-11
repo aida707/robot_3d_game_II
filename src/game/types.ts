@@ -2,7 +2,6 @@ export type DamageType = 'kinetic' | 'explosive' | 'energy' | 'thermal';
 export type SlotType = 'arm' | 'shoulder' | 'core';
 export type SlotId = 'armL' | 'armR' | 'shoulder' | 'shoulder2' | 'core';
 export type TargetChip = 'nearest' | 'strongest' | 'weakest' | 'shielded';
-export type MoveChip = 'kite' | 'charge' | 'hold';
 export type FireMode = 'bullet' | 'missile' | 'rail' | 'beam' | 'mortar' | 'flame' | 'flak' | 'gauss' | 'emp';
 /** 무기가 조준할 수 있는 대상: 지상 / 공중 / 둘 다 */
 export type TargetLayer = 'both' | 'ground' | 'air';
@@ -237,7 +236,7 @@ export interface SaveData {
   /** 완료한 연구 id */
   research: string[];
   loadout: Loadout;
-  chips: { target: TargetChip; move: MoveChip };
+  chips: { target: TargetChip };
   /** 스테이지 id → 최고 별점 */
   stars: Record<number, number>;
   settings: Settings;
@@ -281,7 +280,7 @@ export interface BattleSetup {
   /** 슬롯별로 강화·연구가 반영된 무기 */
   weapons: Partial<Record<SlotId, WeaponDef>>;
   robot: RobotStats;
-  chips: { target: TargetChip; move: MoveChip };
+  chips: { target: TargetChip };
 }
 
 export interface ChapterDef {

@@ -189,10 +189,6 @@ function goHangar(id: number): void {
       save.chips.target = chip;
       refresh();
     },
-    onMoveChip: (chip) => {
-      save.chips.move = chip;
-      refresh();
-    },
     onTab: (tab) => {
       hangarTab = tab;
       goHangar(id);

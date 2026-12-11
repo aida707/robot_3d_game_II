@@ -13,7 +13,7 @@ export function defaultSave(): SaveData {
     weaponLevels: {},
     research: [],
     loadout: { armL: 'autocannon', armR: 'autocannon', shoulder: null, shoulder2: null, core: null },
-    chips: { target: 'nearest', move: 'kite' },
+    chips: { target: 'nearest' },
     stars: {},
     settings: { muted: false, sfx: 0.8, music: 0.5, damageNumbers: true, sfxSamples: true, torsoAim: true },
     robotSkin: DEFAULT_SKIN,
@@ -32,7 +32,8 @@ export function loadSave(): SaveData {
         ...base,
         ...rest,
         loadout: { ...base.loadout, ...parsed.loadout },
-        chips: { ...base.chips, ...parsed.chips },
+        // 예전 이동 칩(chips.move)은 없어졌으므로 조준 칩만 가져온다
+        chips: { target: parsed.chips?.target ?? base.chips.target },
         // 1~2단계 저장 데이터의 muted 필드를 설정으로 옮긴다
         settings: { ...base.settings, ...(muted !== undefined ? { muted } : {}), ...parsed.settings },
       };

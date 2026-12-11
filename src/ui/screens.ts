@@ -2,7 +2,7 @@ import { CHAPTERS, MISSION_ICON, MISSION_LABEL, STAGES, missionGoal } from '../d
 import { ENEMY_MAP } from '../data/enemies';
 import { WEAPONS, WEAPON_MAP } from '../data/weapons';
 import { MODULES, MODULE_MAP } from '../data/modules';
-import { MOVE_CHIPS, RESEARCH, RESEARCH_MAP, TARGET_CHIPS } from '../data/research';
+import { RESEARCH, RESEARCH_MAP, TARGET_CHIPS } from '../data/research';
 import { ROBOT, SLOTS } from '../data/robot';
 import { ROBOT_SKINS } from '../data/assets';
 import {
@@ -25,7 +25,6 @@ import type {
   ChipOption,
   DamageType,
   EnemyDef,
-  MoveChip,
   SaveData,
   Settings,
   SlotId,
@@ -292,7 +291,6 @@ export interface HangarCallbacks {
   onBuyModule(id: string): void;
   onResearch(id: string): void;
   onTargetChip(id: TargetChip): void;
-  onMoveChip(id: MoveChip): void;
   onTab(tab: HangarTab): void;
   onSkin(skinId: string): void;
   onSortie(): void;
@@ -464,7 +462,6 @@ export function renderHangar(root: HTMLElement, stage: StageDef, save: SaveData,
           <p class="robot-stat">${statParts.join(' · ')}</p>
           <h3>전술 칩</h3>
           ${chipSelect('target', '조준', TARGET_CHIPS, save.chips.target, save)}
-          ${chipSelect('move', '이동', MOVE_CHIPS, save.chips.move, save)}
           <h3>이번 적</h3>
           <ul class="enemy-mini">
             ${stageEnemies(stage)
@@ -493,8 +490,7 @@ export function renderHangar(root: HTMLElement, stage: StageDef, save: SaveData,
   skinSelect.addEventListener('change', () => cb.onSkin(skinSelect.value));
   node.querySelectorAll<HTMLSelectElement>('select[data-chip]').forEach((sel) => {
     sel.addEventListener('change', () => {
-      if (sel.dataset.chip === 'target') cb.onTargetChip(sel.value as TargetChip);
-      else cb.onMoveChip(sel.value as MoveChip);
+      cb.onTargetChip(sel.value as TargetChip);
     });
   });
   on(node, '[data-tab]', (el) => cb.onTab(el.dataset.tab as HangarTab));
