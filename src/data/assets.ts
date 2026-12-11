@@ -33,29 +33,8 @@ export interface ModelAsset {
   torsoBone?: string;
 }
 
-/**
- * 플레이어 로봇 디자인 (격납고에서 고른다). 모두 스탯은 같고 겉모습만 다르다.
- * asset이 null이면 절차적으로 그린 기본 로봇.
- * Mech 4종(Quaternius Animated Mech Pack, CC0)은 뼈대가 같아 무기를 몸통(Chest) 양옆 포 위에 얹는다.
- * 장착 위치는 모델 크기 비율로 정해진다 (models.ts buildModelRobot).
- */
-export interface RobotSkin {
-  id: string;
-  name: string;
-  asset: ModelAsset | null;
-}
-
-const mech = (file: string): ModelAsset => ({ url: `models/${file}`, mountBone: 'Chest', torsoBone: 'Torso' });
-
-export const ROBOT_SKINS: RobotSkin[] = [
-  { id: 'rae', name: '레드판다', asset: mech('Mech_RaeTheRedPanda.gltf') },
-  { id: 'barbara', name: '꿀벌', asset: mech('Mech_BarbaraTheBee.gltf') },
-  { id: 'fernando', name: '플라밍고', asset: mech('Mech_FernandoTheFlamingo.gltf') },
-  { id: 'finn', name: '개구리', asset: mech('Mech_FinnTheFrog.gltf') },
-  { id: 'classic', name: '클래식 (기본 로봇)', asset: null },
-];
-
-export const DEFAULT_SKIN = 'rae';
+// 플레이어 로봇은 클래식 디자인을 바탕으로 한 기체 3종(src/data/robot.ts ROBOT_TYPES)이며 절차적으로 그린다.
+// public/models의 Mech 4종(Quaternius, CC0)은 더 이상 격납고에서 고르지 않는다 (개발용 모델 뷰어에서만 볼 수 있음).
 
 export const MODEL_ASSETS: Partial<Record<ModelKey, ModelAsset>> = {
   // 출처: Quaternius (CC0) — Sci-Fi Essentials Kit, Animated Tanks Pack

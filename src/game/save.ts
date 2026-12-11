@@ -1,5 +1,5 @@
 import { STAGES } from '../data/stages';
-import { DEFAULT_SKIN } from '../data/assets';
+import { DEFAULT_ROBOT_TYPE, robotType } from '../data/robot';
 import type { SaveData } from './types';
 
 const KEY = 'mech-tactics-2-save-v1';
@@ -16,7 +16,7 @@ export function defaultSave(): SaveData {
     chips: { target: 'nearest' },
     stars: {},
     settings: { muted: false, sfx: 0.8, music: 0.5, damageNumbers: true, sfxSamples: true, torsoAim: true },
-    robotSkin: DEFAULT_SKIN,
+    robotSkin: DEFAULT_ROBOT_TYPE,
   };
 }
 
@@ -32,6 +32,8 @@ export function loadSave(): SaveData {
         ...base,
         ...rest,
         loadout: { ...base.loadout, ...parsed.loadout },
+        // 예전 디자인(레드판다 등)은 없어졌으므로 기본 로봇으로
+        robotSkin: robotType(parsed.robotSkin).id,
         // 예전 이동 칩(chips.move)은 없어졌으므로 조준 칩만 가져온다
         chips: { target: parsed.chips?.target ?? base.chips.target },
         // 1~2단계 저장 데이터의 muted 필드를 설정으로 옮긴다

@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
-import { MODEL_ASSETS, ROBOT_SKINS, type ModelAsset, type ModelKey } from '../data/assets';
+import { MODEL_ASSETS, type ModelAsset, type ModelKey } from '../data/assets';
 
 /** 종류별 목표 크기. 외부 모델은 이 상자 안에 들어가도록 축척된다. baseY는 모델 바닥 높이. */
 export const FIT: Record<ModelKey, { height: number; width: number; baseY: number }> = {
@@ -41,9 +41,6 @@ export async function fetchBinary(path: string): Promise<ArrayBuffer | null> {
   }
 }
 
-/** 로봇 디자인(스킨) id → 불러온 모델 */
-const skinCache = new Map<string, LoadedModel>();
-
 async function loadOne(loader: GLTFLoader, asset: ModelAsset, warnings: string[]): Promise<LoadedModel | null> {
   const buf = await fetchBinary(asset.url);
   if (!buf) {
@@ -60,7 +57,7 @@ async function loadOne(loader: GLTFLoader, asset: ModelAsset, warnings: string[]
   }
 }
 
-/** 매니페스트의 모델과 로봇 디자인을 모두 불러온다. 실패한 항목은 경고 목록으로 돌려주고 절차적 모델로 대체된다. */
+/** 매니페스트의 모델을 모두 불러온다. 실패한 항목은 경고 목록으로 돌려주고 절차적 모델로 대체된다. */
 export async function loadModels(): Promise<string[]> {
   const loader = new GLTFLoader();
   const warnings: string[] = [];
@@ -69,19 +66,8 @@ export async function loadModels(): Promise<string[]> {
       const loaded = await loadOne(loader, asset, warnings);
       if (loaded) cache.set(key, loaded);
     }),
-    ...ROBOT_SKINS.filter((s) => s.asset).map(async (skin) => {
-      const loaded = await loadOne(loader, skin.asset!, warnings);
-      if (loaded) skinCache.set(skin.id, loaded);
-    }),
   ]);
   return warnings;
-}
-
-/** 로봇 디자인 인스턴스. 절차적 디자인이거나 불러오지 못했으면 null */
-export function instantiateSkin(id: string): { inst: ModelInstance; asset: ModelAsset } | null {
-  const loaded = skinCache.get(id);
-  if (!loaded) return null;
-  return { inst: createInstance(loaded.scene, loaded.clips, loaded.asset, 'robot'), asset: loaded.asset };
 }
 
 export function hasModel(key: ModelKey): boolean {

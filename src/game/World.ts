@@ -335,6 +335,13 @@ export class World {
     return hit;
   }
 
+  /** 지도 경계 밖으로만 나가지 않게 한다 (날고 있을 때는 장애물을 넘는다) */
+  clampBounds(p: THREE.Vector3, radius: number): void {
+    const lim = this.size - 1 - radius;
+    p.x = THREE.MathUtils.clamp(p.x, -lim, lim);
+    p.z = THREE.MathUtils.clamp(p.z, -lim, lim);
+  }
+
   /** 앞으로 가는 길이 장애물에 막히면 돌아갈 방향(접선)을 섞어 준다. dir은 정규화된 수평 방향 */
   steer(p: THREE.Vector3, dir: THREE.Vector3, radius: number, look = 3): THREE.Vector3 {
     let best: Obstacle | null = null;

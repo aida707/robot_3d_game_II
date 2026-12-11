@@ -6,7 +6,7 @@ import { HealthBar } from '../engine/HealthBar';
 import { DamageNumbers, type NumberKind } from '../engine/DamageNumbers';
 import { ENEMY_MAP, ENEMY_SHOTS } from '../data/enemies';
 import { WEAPON_MAP } from '../data/weapons';
-import { LEG_SPEED, PARTS, ROBOT, SLOTS } from '../data/robot';
+import { LEG_SPEED, PARTS, ROBOT, ROBOT_FLY_HEIGHT, SLOTS } from '../data/robot';
 import type { Sfx } from '../audio/sfx';
 import { applyDamage } from './damage';
 import { HIGH_GROUND, World } from './World';
@@ -173,6 +173,8 @@ interface Enemy {
 interface WeaponState {
   slot: SlotId;
   def: WeaponDef;
+  /** 원래 무기 (비행 중에는 def가 지상 전용 → 지상·공중으로 바뀐 사본) */
+  base: WeaponDef;
   mesh: THREE.Object3D;
   muzzle: THREE.Object3D;
   cooldown: number;
@@ -267,6 +269,8 @@ export interface HudState {
   hp: number;
   maxHp: number;
   parts: PartState[];
+  /** TP-34 비행 상태 (비행 기체가 아니면 null) */
+  flight: { active: boolean; left: number; duration: number; cooldown: number; maxCooldown: number } | null;
   shield: number;
   maxShield: number;
   elapsed: number;
@@ -313,6 +317,16 @@ export class Battle {
   /** 상체만 조준 방향으로 돌리는 연출 (설정에서 켜고 끈다) */
   static torsoAim = true;
   private parts: Record<PartId, PartState>;
+  /** 기체 크기에 따른 충돌 반경과 가슴 높이 */
+  private robotRadius: number;
+  private chestY: number;
+  /** TP-34 비행: 나는 중인지, 남은 비행 시간, 재사용 대기, 현재 높이 */
+  private flightActive = false;
+  private flightLeft = 0;
+  private flightCooldown = 0;
+  private altitude = 0;
+  /** 비행이 끝난 뒤 Space를 한 번 떼야 다시 날 수 있다 (계속 누르고 있으면 저절로 다시 뜨지 않게) */
+  private flightNeedsRelease = false;
   /** 로봇의 최근 이동 속도 (적의 예측 사격용, 부드럽게 평균) */
   private robotVel = new THREE.Vector3();
   /** 로봇이 최근 1초쯤 머문 곳의 중심 (좌우로 오가는 회피를 노리는 사격용) */
@@ -394,6 +408,8 @@ export class Battle {
     this.numbers = arena.overlay ? new DamageNumbers(arena.overlay) : null;
     this.hpScale = stage.hpScale ?? 1;
     this.stats = setup.robot;
+    this.robotRadius = ROBOT.radius * setup.robot.size;
+    this.chestY = ROBOT_CHEST_Y * setup.robot.size;
     this.parts = {} as Record<PartId, PartState>;
     for (const part of PARTS) {
       const max = part.id === 'torso' ? setup.robot.maxHp : setup.robot.limbHp;
@@ -434,6 +450,7 @@ export class Battle {
       this.weapons.push({
         slot: slot.id,
         def,
+        base: def,
         mesh,
         muzzle: mesh.userData.muzzle as THREE.Object3D,
         cooldown: Math.random() * 0.3,
@@ -621,7 +638,7 @@ export class Battle {
   }
 
   private buildAlly(base: THREE.Vector3): void {
-    const model = buildRobot('classic');
+    const model = buildRobot('fx132');
     model.setLoadout({ armL: 'autocannon', armR: 'autocannon', shoulder: null, shoulder2: null, core: null });
     model.group.scale.setScalar(ALLY.scale);
     const pos = this.world.freeSpot(base.x + 6, base.z + 2, ALLY.radius);
@@ -809,6 +826,7 @@ export class Battle {
       }
     }
     const status: string[] = [];
+    if (this.airborne) status.push('🚀 비행 중 (지상 무기로 공중 공격)');
     if (this.concealed) status.push('🌿 은폐');
     if (this.highGround) status.push('⛰ 고지대 (사거리·시야 ↑)');
     if (this.world.base && this.distXZ(this.robot.group.position, this.world.base) <= BASE_REPAIR.range) status.push('🔧 기지 수리');
@@ -817,6 +835,15 @@ export class Battle {
       hp: this.hp,
       maxHp: this.stats.maxHp,
       parts: PARTS.map((part) => ({ ...this.parts[part.id] })),
+      flight: this.stats.flight
+        ? {
+            active: this.flightActive,
+            left: this.flightLeft,
+            duration: this.stats.flight.duration,
+            cooldown: this.flightCooldown,
+            maxCooldown: this.stats.flight.cooldown,
+          }
+        : null,
       shield: this.shield,
       maxShield: this.stats.shield,
       elapsed: this.elapsed,
@@ -1015,6 +1042,8 @@ export class Battle {
     if (this.arcIndicator) this.arcIndicator.visible = false;
     this.arrow.visible = false;
     this.dash = null;
+    this.flightActive = false;
+    this.altitude = 0;
     const p = this.robot.group.position;
     p.y = this.world.height(p.x, p.z);
     this.robot.group.rotation.y = this.aimYaw;
@@ -1381,8 +1410,10 @@ export class Battle {
     const g = this.robot.group;
     const p = g.position;
 
-    // 제트팩: 돌진 중이면 비행만 하고, 아니면 돌진할 적을 찾는다
-    if (s.jet && (this.dash || this.legSpeed > 0)) {
+    this.updateFlight(dt);
+
+    // 제트팩: 돌진 중이면 비행만 하고, 아니면 돌진할 적을 찾는다 (TP-34가 날고 있을 때는 쓰지 않는다)
+    if (s.jet && (this.dash || (this.legSpeed > 0 && !this.flightActive && this.altitude < 0.3))) {
       if (!this.dash) {
         this.jetCooldown -= dt;
         const target = this.jetCooldown <= 0 ? this.pickDashTarget(p) : null;
@@ -1413,22 +1444,21 @@ export class Battle {
       let speed = s.speed * amount * this.legSpeed;
       const before = p.clone();
       p.addScaledVector(move, speed * dt);
-      this.world.collide(p, ROBOT.radius);
-      this.collideStructures(p);
+      this.collideWorld(p);
       moving = p.distanceToSquared(before) > 1e-6;
       moveYaw = Math.atan2(move.x, move.z);
     } else {
-      this.world.collide(p, ROBOT.radius);
-      this.collideStructures(p);
+      this.collideWorld(p);
     }
-    p.y = this.world.height(p.x, p.z);
+    const groundY = this.world.height(p.x, p.z);
+    p.y = groundY + this.altitude;
     if (dt > 0) {
       const v = new THREE.Vector3((p.x - startPos.x) / dt, 0, (p.z - startPos.z) / dt);
       this.robotVel.lerp(v, Math.min(1, dt * 6));
       this.robotCenter.lerp(p, Math.min(1, dt * 1.2));
     }
-    this.concealed = this.world.inBush(p.x, p.z);
-    this.highGround = p.y >= HIGH_GROUND;
+    this.concealed = !this.airborne && this.world.inBush(p.x, p.z);
+    this.highGround = groundY >= HIGH_GROUND;
 
     // 조준: 조준 칩이 고른 목표를 향해 초당 turnSpeed도까지만 돈다 (게임 규칙)
     const aim = this.pickAimTarget(p);
@@ -1437,10 +1467,74 @@ export class Battle {
     else if (moveYaw !== null) this.aimYaw = turnToward(this.aimYaw, moveYaw, turn * 1.5);
     this.updateBodyFacing(moveYaw, dt);
 
-    this.walkAmount += ((moving ? 1 : 0) - this.walkAmount) * Math.min(1, dt * 8);
+    this.walkAmount += ((moving && !this.airborne ? 1 : 0) - this.walkAmount) * Math.min(1, dt * 8);
     if (moving) this.walkPhase += dt * 9 * ((s.speed * this.legSpeed) / 3.5);
     this.robot.animateWalk(this.walkPhase, this.walkAmount);
     g.updateMatrixWorld(true);
+  }
+
+  /** 땅에서는 장애물·구조물에 막히고, 날고 있으면 지도 경계만 지킨다 */
+  private collideWorld(p: THREE.Vector3): void {
+    if (this.airborne) {
+      this.world.clampBounds(p, this.robotRadius);
+      return;
+    }
+    this.world.collide(p, this.robotRadius);
+    this.collideStructures(p);
+  }
+
+  /** 땅에서 충분히 떠 있는지 (지상 근접 공격·포탄·장애물을 피하고, 지상 무기로 공중을 쏜다) */
+  private get airborne(): boolean {
+    return this.altitude > 1.5;
+  }
+
+  /**
+   * TP-34 비행: Space(휴대폰은 비행 버튼)를 누르고 있는 동안 최대 duration초 날아오른다.
+   * 손을 떼거나 시간이 다 되면 내려오고, 그때부터 cooldown초 뒤에 다시 날 수 있다.
+   */
+  private updateFlight(dt: number): void {
+    const f = this.stats.flight;
+    if (!f) return;
+    if (this.flightCooldown > 0 && !this.flightActive) this.flightCooldown = Math.max(0, this.flightCooldown - dt);
+    const want = moveInput.fly && !this.robotDead && !this.dash;
+    if (!moveInput.fly) this.flightNeedsRelease = false;
+    if (!this.flightActive && want && this.flightCooldown <= 0 && !this.flightNeedsRelease) {
+      this.flightActive = true;
+      this.flightLeft = f.duration;
+      this.sfx.play('missile');
+    }
+    if (this.flightActive) {
+      this.flightLeft -= dt;
+      if (!want || this.flightLeft <= 0) {
+        this.flightActive = false;
+        this.flightLeft = 0;
+        this.flightCooldown = f.cooldown;
+        this.flightNeedsRelease = want;
+      }
+    }
+    const wasAirborne = this.airborne;
+    const goal = this.flightActive ? ROBOT_FLY_HEIGHT : 0;
+    // 오를 때는 부드럽게, 내려올 때는 조금 더 빨리
+    this.altitude += (goal - this.altitude) * Math.min(1, dt * (this.flightActive ? 2.5 : 3.5));
+    if (!this.flightActive && this.altitude < 0.02) this.altitude = 0;
+    if (wasAirborne !== this.airborne) this.setAirWeapons(this.airborne);
+    // 분사 불꽃: 나는 동안 등 아래 분사구에서 아래로
+    if (this.flightActive || this.altitude > 0.2) {
+      const down = new THREE.Vector3(0, -1, 0);
+      const at = new THREE.Vector3();
+      for (const t of this.robot.thrusters) {
+        t.getWorldPosition(at);
+        this.effects.thrust(at, down);
+        if (this.flightActive) this.effects.thrust(at, down);
+      }
+    }
+  }
+
+  /** 날고 있는 동안에는 지상 전용 무기도 공중 유닛을 노린다 */
+  private setAirWeapons(on: boolean): void {
+    for (const w of this.weapons) {
+      w.def = on && w.base.targets === 'ground' ? { ...w.base, targets: 'both' } : w.base;
+    }
   }
 
   /** 구조물(포탑·사령부)은 밀리지 않으므로 로봇을 밀어낸다 */
@@ -1449,7 +1543,7 @@ export class Battle {
       if (!e.alive || !e.def.structure) continue;
       const dx = p.x - e.pos.x;
       const dz = p.z - e.pos.z;
-      const min = e.def.radius + ROBOT.radius;
+      const min = e.def.radius + this.robotRadius;
       const d = Math.hypot(dx, dz);
       if (d < min && d > 1e-4) {
         p.x = e.pos.x + (dx / d) * min;
@@ -1498,9 +1592,9 @@ export class Battle {
     const dir = new THREE.Vector3(e.pos.x - from.x, 0, e.pos.z - from.z);
     const len = dir.length();
     if (len > 1e-4) dir.divideScalar(len);
-    const gap = e.def.radius + ROBOT.radius + 0.2;
+    const gap = e.def.radius + this.robotRadius + 0.2;
     const land = new THREE.Vector3(e.pos.x - dir.x * gap, 0, e.pos.z - dir.z * gap);
-    this.world.collide(land, ROBOT.radius);
+    this.world.collide(land, this.robotRadius);
     return land;
   }
 
@@ -1735,6 +1829,7 @@ export class Battle {
 
   private damageRobot(amount: number): void {
     if (this.finished) return;
+    amount *= this.stats.damageTaken; // 기체 방어력
     this.lastHitAt = this.elapsed;
     if (this.robotAcc.timer <= 0) this.robotAcc.timer = NUMBER_WINDOW;
     this.robotAcc.raw += amount;
@@ -1770,7 +1865,7 @@ export class Battle {
       this.robotDead = true;
       // 몸통 파괴는 큰 폭발: 화염구 두 겹과 충격파
       const pos = this.robot.group.position;
-      const chest = new THREE.Vector3(pos.x, pos.y + ROBOT_CHEST_Y, pos.z);
+      const chest = new THREE.Vector3(pos.x, pos.y + this.chestY, pos.z);
       this.effects.explosion(chest, 4.5, 0xffaa44);
       this.effects.explosion(chest.clone().setY(pos.y + 1), 3, 0xff6622);
       this.effects.shockwave(new THREE.Vector3(pos.x, pos.y + 0.3, pos.z), 7, 0xffaa44);
@@ -2135,7 +2230,7 @@ export class Battle {
 
   /** 적이 노릴 대상과 갈 곳 */
   private goalOf(e: Enemy, rp: THREE.Vector3): { x: number; z: number; target: 'robot' | 'base' | 'ally' | null; reach: number } {
-    const robotReach = e.def.attackRange + e.def.radius + ROBOT.radius;
+    const robotReach = e.def.attackRange + e.def.radius + this.robotRadius;
     if (e.def.structure) return { x: rp.x, z: rp.z, target: e.alerted ? 'robot' : null, reach: robotReach };
     if (e.mode === 'guard') return { x: e.home.x, z: e.home.z, target: null, reach: 1 };
     const base = this.world.base;
@@ -2190,7 +2285,9 @@ export class Battle {
       }
 
       if (!stunned) e.cooldown -= dt;
-      const canHit = goal.target === 'base' || goal.target === 'ally' || (goal.target === 'robot' && !this.dash);
+      // 날고 있는 로봇에게는 지상 근접 공격(드론·자폭 로버)이 닿지 않는다
+      const reachAir = def.ranged || !!def.flying || !this.airborne;
+      const canHit = goal.target === 'base' || goal.target === 'ally' || (goal.target === 'robot' && !this.dash && reachAir);
       if (!stunned && !this.finished && canHit && d <= goal.reach && e.cooldown <= 0 && def.attackDamage + (def.explode?.damage ?? 0) > 0) {
         e.cooldown = def.attackCooldown;
         this.enemyAttack(e, goal.target === 'base' ? 'base' : goal.target === 'ally' ? 'ally' : 'robot');
@@ -2293,10 +2390,10 @@ export class Battle {
     if (atBase && base) aim = new THREE.Vector3(base.x, (this.baseGroup?.position.y ?? 0) + 2.4, base.z);
     else if (atAlly) aim = new THREE.Vector3(this.ally!.pos.x, this.ally!.model.group.position.y + 1.6, this.ally!.pos.z);
     else {
-      aim = new THREE.Vector3(rp.x, rp.y + ROBOT_CHEST_Y, rp.z);
+      aim = new THREE.Vector3(rp.x, rp.y + this.chestY, rp.z);
       if (cfg.center && Math.random() < cfg.center) {
         const c = this.robotCenter;
-        aim.set(c.x, this.world.height(c.x, c.z) + ROBOT_CHEST_Y, c.z);
+        aim.set(c.x, c.y + this.chestY, c.z);
       } else if (cfg.accuracy) {
         const [lo, hi] = cfg.accuracy;
         aim = this.leadPoint(from, aim, this.robotVel, cfg.speed, lo + Math.random() * (hi - lo));
@@ -2383,10 +2480,10 @@ export class Battle {
         b.pos.z += nz * overlap * (ma / (ma + mb));
       }
       if (a.def.structure) continue;
-      if (!this.robotDead && !this.dash && !a.def.flying) {
+      if (!this.robotDead && !this.dash && !a.def.flying && !this.airborne) {
         const dx = a.pos.x - rp.x;
         const dz = a.pos.z - rp.z;
-        const min = a.def.radius + ROBOT.radius;
+        const min = a.def.radius + this.robotRadius;
         const d = Math.hypot(dx, dz);
         if (d < min && d > 1e-4) {
           a.pos.x = rp.x + (dx / d) * min;
@@ -2461,7 +2558,7 @@ export class Battle {
           ? new THREE.Vector3(a.pos.x, a.model.group.position.y + 1.6, a.pos.z)
           : null
         : robotOk
-          ? new THREE.Vector3(rp.x, rp.y + ROBOT_CHEST_Y, rp.z)
+          ? new THREE.Vector3(rp.x, rp.y + this.chestY, rp.z)
           : null;
       if (chase) {
         const want = chase.sub(pr.mesh.position).normalize().multiplyScalar(pr.speed);
@@ -2482,7 +2579,7 @@ export class Battle {
 
     // 맞은 대상 판정 (탄이 빠르지 않아 한 프레임에 몸통을 건너뛰지 않는다)
     const ground = this.world.height(pos.x, pos.z);
-    if (robotOk && Math.hypot(pos.x - rp.x, pos.z - rp.z) < ROBOT.radius + 0.3 && pos.y >= rp.y - 0.2 && pos.y <= rp.y + 3.4) {
+    if (robotOk && Math.hypot(pos.x - rp.x, pos.z - rp.z) < this.robotRadius + 0.3 && pos.y >= rp.y - 0.2 && pos.y <= rp.y + 3.4) {
       pr.hit = 'robot';
     } else if (this.ally?.alive && Math.hypot(pos.x - this.ally.pos.x, pos.z - this.ally.pos.z) < ALLY.radius + 0.35 && pos.y <= this.ally.model.group.position.y + 3) {
       pr.hit = 'ally';
@@ -2512,8 +2609,8 @@ export class Battle {
     this.sfx.play('explosion');
     const scale = (d: number) => (d <= r ? 1 - 0.5 * (d / r) : 0);
     const rp = this.robot.group.position;
-    if (!this.robotDead && !this.dash && !this.finished) {
-      const k = scale(Math.max(0, Math.hypot(at.x - rp.x, at.z - rp.z) - ROBOT.radius * 0.5));
+    if (!this.robotDead && !this.dash && !this.finished && !this.airborne) {
+      const k = scale(Math.max(0, Math.hypot(at.x - rp.x, at.z - rp.z) - this.robotRadius * 0.5));
       if (k > 0) {
         this.damageRobot(pr.damage * k);
         this.arena.addShake(0.15);

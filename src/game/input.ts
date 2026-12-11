@@ -16,18 +16,34 @@ class MoveInput {
   private down = new Set<string>();
   /** 가상 조이스틱 입력 (손가락을 떼면 0) */
   private stick = { x: 0, y: 0 };
+  /** 비행 버튼 (Space 또는 휴대폰 비행 버튼을 누르고 있는 동안 true) */
+  private flyKey = false;
+  private flyTouch = false;
 
   constructor() {
     window.addEventListener('keydown', (e) => {
+      if (e.code === 'Space') {
+        const tag = (e.target as HTMLElement)?.tagName;
+        if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+        this.flyKey = true;
+        e.preventDefault(); // 포커스된 버튼이 눌리거나 화면이 스크롤되지 않게
+        return;
+      }
       if (!(e.code in KEYS)) return;
       // 입력창에 쓰는 중이면 무시
       if ((e.target as HTMLElement)?.tagName === 'INPUT') return;
       this.down.add(e.code);
       e.preventDefault();
     });
-    window.addEventListener('keyup', (e) => this.down.delete(e.code));
+    window.addEventListener('keyup', (e) => {
+      if (e.code === 'Space') {
+        this.flyKey = false;
+        e.preventDefault();
+      }
+      this.down.delete(e.code);
+    });
     // 창을 벗어나면 눌린 키가 계속 눌린 채로 남지 않게 한다
-    window.addEventListener('blur', () => this.down.clear());
+    window.addEventListener('blur', () => this.clear());
   }
 
   /** 화면 기준 이동 방향 */
@@ -46,9 +62,30 @@ class MoveInput {
     return { x, y };
   }
 
+  /** 비행 버튼을 누르고 있는지 */
+  get fly(): boolean {
+    return this.flyKey || this.flyTouch;
+  }
+
   clear(): void {
     this.down.clear();
     this.stick = { x: 0, y: 0 };
+    this.flyKey = this.flyTouch = false;
+  }
+
+  /** 휴대폰 비행 버튼을 붙인다 (누르고 있는 동안 비행) */
+  bindFlyButton(btn: HTMLElement): void {
+    const on = (e: PointerEvent) => {
+      this.flyTouch = true;
+      btn.setPointerCapture(e.pointerId);
+      e.preventDefault();
+    };
+    const off = () => {
+      this.flyTouch = false;
+    };
+    btn.addEventListener('pointerdown', on);
+    btn.addEventListener('pointerup', off);
+    btn.addEventListener('pointercancel', off);
   }
 
   /** 가상 조이스틱을 붙인다 (전투 HUD가 만든 요소) */

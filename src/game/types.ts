@@ -244,7 +244,7 @@ export interface SaveData {
   /** 스테이지 id → 최고 별점 */
   stars: Record<number, number>;
   settings: Settings;
-  /** 로봇 디자인 id (src/data/assets.ts ROBOT_SKINS). 스탯에는 영향 없음 */
+  /** 로봇 기체 id (src/data/robot.ts ROBOT_TYPES: fx132·x140·tp34). 예전 디자인 id면 기본 로봇 */
   robotSkin: string;
 }
 
@@ -272,7 +272,34 @@ export type ShotType = 'aimed' | 'lead' | 'shell' | 'homing';
 /** 로봇 부위: 몸통(머리 포함)·왼팔·오른팔·왼다리·오른다리 */
 export type PartId = 'torso' | 'armL' | 'armR' | 'legL' | 'legR';
 
+/** 격납고에서 고르는 로봇 기체 (src/data/robot.ts ROBOT_TYPES) */
+export interface RobotTypeDef {
+  id: string;
+  name: string;
+  /** 한 단어 성격 (격납고 표시) */
+  role: string;
+  desc: string;
+  /** 클래식 디자인 변형: 기본 / 머리 칼날 뿔 / 머리 없이 몸통 조종석 */
+  look: 'classic' | 'horn' | 'cockpit';
+  size: number;
+  damage: number;
+  /** 받는 피해 감소율 (0.1이면 10% 덜 받음, -0.05면 5% 더 받음) */
+  defense: number;
+  speed: number;
+  /** Space 길게: 비행 (초) */
+  flight?: { duration: number; cooldown: number };
+}
+
 export interface RobotStats {
+  /** 기체 id (ROBOT_TYPES) */
+  type: string;
+  /** 크기 배율 (모델·충돌 반경) */
+  size: number;
+  /** 무기 피해 배율 (buildBattleSetup에서 무기에 이미 반영됨) */
+  damage: number;
+  /** 받는 피해 배율 (1 - 방어력) */
+  damageTaken: number;
+  flight: { duration: number; cooldown: number } | null;
   /** 몸통 최대 체력 (몸통이 부서지면 패배) */
   maxHp: number;
   /** 팔·다리 각각의 최대 체력 */

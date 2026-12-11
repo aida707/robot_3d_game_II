@@ -1236,6 +1236,30 @@ p {
   font-size: 12px;
 }
 
+/* TP-34 비행 게이지 */
+.hud-flight {
+  display: grid;
+  gap: 3px;
+  font-size: 12px;
+}
+
+.hud-flight .meter {
+  height: 6px;
+}
+
+.hud-flight .meter i {
+  background: var(--cyan);
+}
+
+.hud-flight.active .meter i {
+  background: #ffa53a;
+}
+
+.hud-flight.cooling .meter i {
+  background: #6b7484;
+}
+
+.hud-flight[hidden],
 .hud-base[hidden],
 .hud-progress[hidden] {
   display: none;
@@ -1325,6 +1349,28 @@ p {
   border: 2px solid rgba(92, 225, 255, 0.4);
   pointer-events: auto;
   touch-action: none;
+}
+
+/* TP-34 비행 버튼 (휴대폰, 누르고 있는 동안 비행) */
+.fly-btn {
+  position: absolute;
+  right: 24px;
+  bottom: 190px;
+  width: 76px;
+  height: 76px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 165, 58, 0.6);
+  background: rgba(255, 165, 58, 0.18);
+  color: #ffd8a8;
+  font-size: 13px;
+  line-height: 1.2;
+  pointer-events: auto;
+  touch-action: none;
+  user-select: none;
+}
+
+.fly-btn[hidden] {
+  display: none;
 }
 
 .stick i {

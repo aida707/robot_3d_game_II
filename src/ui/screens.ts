@@ -3,8 +3,7 @@ import { ENEMY_MAP } from '../data/enemies';
 import { WEAPONS, WEAPON_MAP } from '../data/weapons';
 import { MODULES, MODULE_MAP } from '../data/modules';
 import { RESEARCH, RESEARCH_MAP, TARGET_CHIPS } from '../data/research';
-import { ROBOT, SLOTS } from '../data/robot';
-import { ROBOT_SKINS } from '../data/assets';
+import { ROBOT, ROBOT_TYPES, SLOTS, robotType } from '../data/robot';
 import {
   MAX_WEAPON_LEVEL,
   hasAnyWeapon,
@@ -438,7 +437,12 @@ export function renderHangar(root: HTMLElement, stage: StageDef, save: SaveData,
       </label>`;
   }).join('');
 
+  const pct = (v: number) => `${v >= 0 ? '+' : ''}${Math.round(v * 100)}%`;
+  const type = robotType(save.robotSkin);
   const statParts = [`몸통 ${robotStats.maxHp} · 팔·다리 각 ${robotStats.limbHp}`];
+  if (type.damage !== 1) statParts.push(`공격력 ${pct(type.damage - 1)}`);
+  if (type.defense !== 0) statParts.push(`방어력 ${pct(type.defense)}`);
+  if (type.size !== 1) statParts.push(`크기 ${pct(type.size - 1)}`);
   if (robotStats.shield) statParts.push(`실드 ${robotStats.shield}`);
   if (robotStats.repair) statParts.push(`수리 ${robotStats.repair}/초`);
   statParts.push(`이동 속도 ${robotStats.speed}`, `회전 ${ROBOT.turnSpeed}°/초`);
@@ -462,12 +466,12 @@ export function renderHangar(root: HTMLElement, stage: StageDef, save: SaveData,
         <section class="panel loadout">
           <h2>장착</h2>
           <label class="slot">
-            <span>디자인</span>
+            <span>로봇</span>
             <select data-skin>
-              ${ROBOT_SKINS.map((s) => `<option value="${s.id}" ${s.id === save.robotSkin ? 'selected' : ''}>${s.name}</option>`).join('')}
+              ${ROBOT_TYPES.map((t) => `<option value="${t.id}" ${t.id === robotType(save.robotSkin).id ? 'selected' : ''}>${t.name} · ${t.role}</option>`).join('')}
             </select>
           </label>
-          <p class="chip-desc">겉모습만 바뀌며 성능은 모두 같습니다.</p>
+          <p class="chip-desc">${robotType(save.robotSkin).desc}</p>
           ${slotRows}
           <div class="power ${over ? 'over' : ''}">
             <div class="power-head"><span>전력</span><b>${used} / ${robotStats.powerCapacity}</b></div>
@@ -587,6 +591,7 @@ export function renderHud(
           <div class="meter shield" hidden><i></i></div>
           <b class="hp-text" hidden></b>
           <div class="hud-robot">${ROBOT_FIGURE}<ul class="part-list"></ul></div>
+          <div class="hud-flight" hidden><span class="label"></span><div class="meter flight"><i></i></div></div>
           <span class="hud-status"></span>
         </div>
         <div class="panel hud-info">
@@ -611,13 +616,20 @@ export function renderHud(
       <div class="hud-toast" hidden></div>
       <div class="paused-banner" hidden>일시정지 · P 또는 Esc로 계속</div>
       <div class="panel hud-map"><canvas width="360" height="360"></canvas></div>
-      ${touch ? '<div class="stick"><i></i></div>' : ''}
+      ${touch ? '<div class="stick"><i></i></div><button class="fly-btn" hidden>🚀<br>비행</button>' : ''}
       <p class="hud-hint">${touch ? '왼쪽 아래 조이스틱으로 이동 · 공격은 자동' : 'WASD·방향키: 이동 · 공격은 자동 · 드래그: 시점 회전 · 휠: 확대'}</p>
     </div>`,
   );
   const minimap = new Minimap(node.querySelector<HTMLCanvasElement>('.hud-map canvas')!);
   const stick = node.querySelector<HTMLElement>('.stick');
   if (stick) moveInput.bindStick(stick, stick.querySelector('i')!);
+  const flyBtn = node.querySelector<HTMLElement>('.fly-btn');
+  if (flyBtn) moveInput.bindFlyButton(flyBtn);
+  const flightEl = node.querySelector<HTMLElement>('.hud-flight')!;
+  const flightLabel = flightEl.querySelector<HTMLElement>('.label')!;
+  const flightBar = flightEl.querySelector<HTMLElement>('i')!;
+  const hintEl = node.querySelector<HTMLElement>('.hud-hint')!;
+  let flightShown = false;
 
   const camBtn = node.querySelector<HTMLElement>('.camera')!;
   const toggleCam = () => {
@@ -687,6 +699,28 @@ export function renderHud(
         .map((pt) => `<li class="${pt.hp <= 0 ? 'broken' : ''}"><i style="background:${partColor(pt.hp / pt.max)}"></i>${pt.label}<b>${pt.hp <= 0 ? '파괴' : fmt(pt.hp)}</b></li>`)
         .join('');
       if (parts !== lastParts) partList.innerHTML = lastParts = parts;
+      // TP-34 비행 게이지: 나는 중(남은 시간) / 재사용 대기 / 준비
+      if (s.flight) {
+        if (!flightShown) {
+          flightShown = true;
+          flightEl.hidden = false;
+          if (flyBtn) flyBtn.hidden = false;
+          if (!touch) hintEl.textContent += ' · Space 길게: 비행';
+        }
+        const f = s.flight;
+        flightEl.classList.toggle('active', f.active);
+        flightEl.classList.toggle('cooling', !f.active && f.cooldown > 0);
+        if (f.active) {
+          flightLabel.textContent = `🚀 비행 중 ${f.left.toFixed(1)}초`;
+          flightBar.style.width = `${(f.left / f.duration) * 100}%`;
+        } else if (f.cooldown > 0) {
+          flightLabel.textContent = `비행 재사용 ${f.cooldown.toFixed(1)}초`;
+          flightBar.style.width = `${(1 - f.cooldown / f.maxCooldown) * 100}%`;
+        } else {
+          flightLabel.textContent = touch ? '비행 준비 (🚀 버튼을 누르고 있기)' : '비행 준비 (Space 길게)';
+          flightBar.style.width = '100%';
+        }
+      }
       shieldMeter.hidden = hpText.hidden = s.maxShield <= 0;
       if (s.maxShield > 0) {
         shieldBar.style.width = `${(s.shield / s.maxShield) * 100}%`;

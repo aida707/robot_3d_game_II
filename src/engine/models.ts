@@ -2,7 +2,9 @@ import * as THREE from 'three';
 import { SLOTS } from '../data/robot';
 import { WEAPON_MAP } from '../data/weapons';
 import { MODULE_MAP } from '../data/modules';
-import { FLY_ALTITUDE, instantiateModel, instantiateSkin, setFlash, type Flashable, type ModelInstance } from './assets';
+import { FLY_ALTITUDE, instantiateModel, setFlash, type Flashable, type ModelInstance } from './assets';
+import { robotType } from '../data/robot';
+import type { RobotTypeDef } from '../game/types';
 import type { ModelAsset } from '../data/assets';
 import type { EnemyDef, Loadout, SlotId } from '../game/types';
 
@@ -226,6 +228,8 @@ export interface RobotModel {
   setLegVisible(side: 'legL' | 'legR', visible: boolean): void;
   /** 부위가 몸통에 이어지는 곳(어깨·엉덩이)의 월드 위치. 부서진 부위의 불꽃 위치로 쓴다 */
   jointPosition(part: 'armL' | 'armR' | 'legL' | 'legR', out: THREE.Vector3): THREE.Vector3;
+  /** 비행 분사구 (불꽃이 아래로 나오는 곳). 비행 기체가 아니면 비어 있다 */
+  thrusters: THREE.Object3D[];
 }
 
 const SPECIAL_CLIPS = { victory: /dance|victory|cheer|yes/i, death: /death|die/i };
@@ -261,9 +265,9 @@ function makeMounts(parent: THREE.Object3D, positions: Record<SlotId, Vec3>) {
 const HIT_RED = new THREE.Color();
 
 /** 고른 디자인(스킨)으로 로봇을 만든다. 절차적 디자인이거나 모델을 불러오지 못했으면 기본 로봇. */
-export function buildRobot(skinId: string): RobotModel {
-  const skin = instantiateSkin(skinId);
-  return skin ? buildModelRobot(skin.inst, skin.asset) : buildProceduralRobot();
+/** 격납고에서 고른 기체(ROBOT_TYPES)의 로봇. 모두 클래식 디자인을 바탕으로 절차적으로 그린다 */
+export function buildRobot(typeId: string): RobotModel {
+  return buildProceduralRobot(robotType(typeId));
 }
 
 /** 외부 모델 로봇. 무기 장착 지점은 매니페스트의 mounts, 없으면 크기 비율로 정한다. */
@@ -362,6 +366,7 @@ export function buildModelRobot(inst: ModelInstance, asset: ModelAsset): RobotMo
       inst.mixer?.update(dt);
       if (inst.mixer) applyTwist();
     },
+    thrusters: [],
     jointPosition(part, out) {
       if (part === 'armL' || part === 'armR') return mounts[part].getWorldPosition(out);
       const hip = hips[part];
@@ -379,10 +384,31 @@ export function buildModelRobot(inst: ModelInstance, asset: ModelAsset): RobotMo
   };
 }
 
-function buildProceduralRobot(): RobotModel {
-  const bodyMat = std(0x6f8296, { metalness: 0.6, roughness: 0.4 });
+/** 기체별 색 (디자인은 같고 색과 머리 부분만 다르다) */
+const ROBOT_COLORS: Record<RobotTypeDef['look'], { body: number; accent: number }> = {
+  classic: { body: 0x6f8296, accent: 0x33ddff },
+  horn: { body: 0x5b6573, accent: 0xff4a3a },
+  cockpit: { body: 0x9aa9b4, accent: 0xffa53a },
+};
+
+/** X-140의 칼날 뿔: 옆에서 본 모양(앞으로 휘어 올라가는 날)을 얇게 밀어낸다 */
+function bladeHorn(): THREE.Mesh {
+  const shape = new THREE.Shape();
+  shape.moveTo(-0.13, 0);
+  shape.lineTo(0.13, 0);
+  shape.quadraticCurveTo(0.2, 0.38, 0.4, 0.8);
+  shape.quadraticCurveTo(0.02, 0.45, -0.13, 0);
+  const geo = new THREE.ExtrudeGeometry(shape, { depth: 0.07, bevelEnabled: true, bevelThickness: 0.015, bevelSize: 0.015, bevelSegments: 1 });
+  geo.translate(0, 0, -0.035);
+  geo.rotateY(-Math.PI / 2); // 모양의 x(앞) → 로봇의 +z(정면)
+  return shadowed(new THREE.Mesh(geo, std(0xdfe7ef, { metalness: 0.9, roughness: 0.22 })));
+}
+
+function buildProceduralRobot(type: RobotTypeDef): RobotModel {
+  const colors = ROBOT_COLORS[type.look];
+  const bodyMat = std(colors.body, { metalness: 0.6, roughness: 0.4 });
   const darkMat = std(0x2a3038, { metalness: 0.4, roughness: 0.7 });
-  const accentMat = glow(0x33ddff, 2.2);
+  const accentMat = glow(colors.accent, 2.2);
 
   const group = new THREE.Group();
   group.add(box(1.1, 0.35, 0.7, darkMat, 0, 1.35, 0));
@@ -404,12 +430,56 @@ function buildProceduralRobot(): RobotModel {
   upper.position.y = 1.5;
   group.add(upper);
   upper.add(box(1.6, 1.0, 1.0, bodyMat, 0, 0.55, 0));
-  upper.add(box(1.2, 0.5, 0.2, darkMat, 0, 0.45, 0.55));
-  upper.add(box(0.9, 0.12, 0.05, accentMat, 0, 0.82, 0.53));
-  upper.add(box(0.6, 0.38, 0.6, bodyMat, 0, 1.25, 0.05));
-  upper.add(box(0.45, 0.09, 0.04, accentMat, 0, 1.28, 0.37));
   upper.add(box(0.5, 0.55, 0.7, darkMat, -1.05, 0.7, 0));
   upper.add(box(0.5, 0.55, 0.7, darkMat, 1.05, 0.7, 0));
+  const thrusters: THREE.Object3D[] = [];
+  if (type.look === 'cockpit') {
+    // TP-34: 머리 없이 몸통 앞에 유리 조종석, 안에 조종사. 등 아래에 비행 분사구 둘
+    const glass = new THREE.MeshStandardMaterial({
+      color: 0x8fdcff,
+      transparent: true,
+      opacity: 0.45,
+      metalness: 0.2,
+      roughness: 0.05,
+      emissive: 0x0b3a55,
+      emissiveIntensity: 0.6,
+      depthWrite: false,
+    });
+    const dome = new THREE.Mesh(new THREE.SphereGeometry(0.45, 20, 12, 0, Math.PI * 2, 0, Math.PI / 2).rotateX(Math.PI / 2), glass);
+    dome.scale.set(1.2, 0.85, 0.8);
+    dome.position.set(0, 0.6, 0.5);
+    dome.renderOrder = 2;
+    const frame = shadowed(new THREE.Mesh(new THREE.TorusGeometry(0.45, 0.05, 8, 28), darkMat));
+    frame.scale.set(1.2, 0.85, 1);
+    frame.position.set(0, 0.6, 0.51);
+    const pilot = new THREE.Mesh(new THREE.SphereGeometry(0.15, 12, 10), std(0x23272d, { roughness: 0.6 }));
+    pilot.position.set(0, 0.62, 0.55);
+    const visor = box(0.2, 0.05, 0.05, accentMat, 0, 0.64, 0.68);
+    upper.add(dome, frame, pilot, visor);
+    upper.add(box(0.7, 0.06, 0.1, accentMat, 0, 1.07, 0.38)); // 머리 대신 몸통 위 센서 띠
+    for (const x of [-0.45, 0.45]) {
+      const nozzle = shadowed(new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.17, 0.32, 12), darkMat));
+      nozzle.position.set(x, 0.18, -0.58);
+      upper.add(nozzle);
+      upper.add(box(0.2, 0.04, 0.2, accentMat, x, 0.01, -0.58));
+      const tip = new THREE.Object3D();
+      tip.position.set(x, -0.02, -0.58);
+      upper.add(tip);
+      thrusters.push(tip);
+    }
+  } else {
+    upper.add(box(1.2, 0.5, 0.2, darkMat, 0, 0.45, 0.55));
+    upper.add(box(0.9, 0.12, 0.05, accentMat, 0, 0.82, 0.53));
+    upper.add(box(0.6, 0.38, 0.6, bodyMat, 0, 1.25, 0.05));
+    upper.add(box(0.45, 0.09, 0.04, accentMat, 0, 1.28, 0.37));
+    if (type.look === 'horn') {
+      // X-140: 머리 위 칼날 뿔 하나
+      const horn = bladeHorn();
+      horn.position.set(0, 1.44, 0.02);
+      upper.add(horn);
+    }
+  }
+  group.scale.setScalar(type.size);
 
   const { weaponMeshes, setLoadout, mounts } = makeMounts(upper, {
     armL: [1.1, 0.25, 0.15],
@@ -442,6 +512,7 @@ function buildProceduralRobot(): RobotModel {
     setLegVisible(side, visible) {
       (side === 'legL' ? legL : legR).visible = visible;
     },
+    thrusters,
     jointPosition(part, out) {
       if (part === 'armL' || part === 'armR') return mounts[part].getWorldPosition(out);
       return (part === 'legL' ? legL : legR).getWorldPosition(out);

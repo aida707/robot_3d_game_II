@@ -1,4 +1,4 @@
-import { ROBOT, SLOTS } from '../data/robot';
+import { ROBOT, SLOTS, robotType } from '../data/robot';
 import { WEAPON_MAP } from '../data/weapons';
 import { MODULE_MAP } from '../data/modules';
 import type { BattleSetup, Loadout, RobotStats, SaveData, SlotDef, SlotId, WeaponDef } from './types';
@@ -75,6 +75,12 @@ export function resolveWeapon(save: SaveData, id: string): WeaponDef {
   return w;
 }
 
+/** 기체 공격력 배율을 무기에 반영한다 (화상 피해 포함) */
+function robotWeapon(w: WeaponDef, mul: number): WeaponDef {
+  if (mul === 1) return w;
+  return { ...w, damage: w.damage * mul, burn: w.burn ? { ...w.burn, dps: w.burn.dps * mul } : w.burn };
+}
+
 /** 연구로 열리는 슬롯(어깨 2)을 쓸 수 있는지 */
 export function slotUnlocked(save: SaveData, slot: SlotDef): boolean {
   return !slot.research || save.research.includes(slot.research);
@@ -82,11 +88,17 @@ export function slotUnlocked(save: SaveData, slot: SlotDef): boolean {
 
 export function resolveRobot(save: SaveData): RobotStats {
   const has = (r: string) => save.research.includes(r);
+  const type = robotType(save.robotSkin);
   const s: RobotStats = {
+    type: type.id,
+    size: type.size,
+    damage: type.damage,
+    damageTaken: 1 - type.defense,
+    flight: type.flight ?? null,
     maxHp: ROBOT.maxHp,
     limbHp: ROBOT.limbHp,
     powerCapacity: ROBOT.powerCapacity,
-    speed: ROBOT.speed,
+    speed: +(ROBOT.speed * type.speed).toFixed(2),
     shield: 0,
     shieldRegen: 0,
     repair: 0,
@@ -103,7 +115,7 @@ export function resolveRobot(save: SaveData): RobotStats {
     s.shield += core.shield ?? 0;
     s.shieldRegen += core.shieldRegen ?? 0;
     s.repair += core.repair ?? 0;
-    s.jet = core.jet ?? null;
+    s.jet = core.jet ? { ...core.jet, damage: core.jet.damage * type.damage } : null;
   }
   return s;
 }
@@ -131,7 +143,7 @@ export function buildBattleSetup(save: SaveData): BattleSetup {
       continue;
     }
     const id = loadout[slot.id];
-    if (slot.type !== 'core' && id) weapons[slot.id] = resolveWeapon(save, id);
+    if (slot.type !== 'core' && id) weapons[slot.id] = robotWeapon(resolveWeapon(save, id), robotType(save.robotSkin).damage);
   }
   return {
     loadout,

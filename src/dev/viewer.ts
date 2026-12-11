@@ -67,7 +67,7 @@ const controls = new OrbitControls(camera, renderer.domElement);
 controls.target.set(0, 1.4, 0);
 
 // 비교용: 게임의 기본(절차적) 로봇
-const reference = buildRobot('classic');
+const reference = buildRobot('fx132');
 reference.setLoadout({ armL: null, armR: null, shoulder: null, shoulder2: null, core: null });
 reference.group.position.set(-4, 0, 0);
 scene.add(reference.group);
